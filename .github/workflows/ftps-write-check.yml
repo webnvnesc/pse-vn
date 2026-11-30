@@ -1,0 +1,133 @@
+name: Direct FTPS write check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/ftps-write-check.yml'
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify create, read, update, rename and delete in isolated directory
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib, ssl, os, urllib.parse, uuid, io, time
+          from pathlib import PurePosixPath
+          checks = []
+          def report(label, status):
+              text = label + ": " + status
+              checks.append(text)
+              print(text, flush=True)
+          def reason(e):
+              if isinstance(e, ssl.SSLCertVerificationError):
+                  return "CERT_VERIFY_" + str(e.verify_code)
+              if isinstance(e, ftplib.Error):
+                  return type(e).__name__ + "_" + (str(e)[:3] if str(e)[:3].isdigit() else "UNKNOWN")
+              return type(e).__name__
+          def names(ftp):
+              return {PurePosixPath(n.rstrip("/")).name for n in ftp.nlst()}
+          ftp = None
+          created = False
+          root = None
+          directory = "pse-access-check-" + uuid.uuid4().hex
+          files = ("probe.txt", "renamed.txt")
+          success = False
+          phase = "SETUP"
+          try:
+              raw = os.environ["FTP_SERVER"].strip()
+              server = urllib.parse.urlsplit(raw if "://" in raw else "//" + raw)
+              host, port = server.hostname, server.port or 21
+              if not host or port == 990 or server.username or server.password or server.scheme not in ("","ftp","ftps"):
+                  raise ValueError("Explicit FTPS required")
+              ctx = ssl.create_default_context()
+              ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+              phase = "TLS"
+              for attempt in range(2):
+                  ftp = ftplib.FTP_TLS(context=ctx, timeout=25)
+                  try:
+                      ftp.connect(host, port)
+                      ftp.auth()
+                      break
+                  except Exception:
+                      ftp.close()
+                      if attempt: raise
+                      time.sleep(2)
+              report("Verified TLS", "PASS")
+              phase = "LOGIN"
+              ftp.login(os.environ["FTP_USERNAME"], os.environ["FTP_PASSWORD"])
+              ftp.prot_p()
+              report("FTPS login", "PASS")
+              phase = "LOCATE_ROOT"
+              origin = ftp.pwd()
+              for candidate in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+                  try:
+                      ftp.cwd(origin)
+                      if candidate != ".": ftp.cwd(candidate)
+                      if {"administrator","configuration.php"} <= names(ftp):
+                          root = ftp.pwd()
+                          break
+                  except ftplib.error_perm:
+                      continue
+              if root is None:
+                  raise RuntimeError("Joomla root not confirmed")
+              report("Joomla root", "PASS")
+              phase = "MKD"
+              ftp.mkd(directory)
+              created = True
+              ftp.cwd(directory)
+              report("Create isolated directory", "PASS")
+              phase = "CREATE"
+              ftp.storbinary("STOR probe.txt", io.BytesIO(b"pse ftps check v1\n"))
+              report("Create file", "PASS")
+              phase = "READ"
+              def get_file(name):
+                  out = io.BytesIO()
+                  ftp.retrbinary("RETR " + name, out.write)
+                  return out.getvalue()
+              assert get_file("probe.txt") == b"pse ftps check v1\n"
+              report("Read created file", "PASS")
+              phase = "UPDATE"
+              ftp.storbinary("STOR probe.txt", io.BytesIO(b"pse ftps check v2\n"))
+              assert get_file("probe.txt") == b"pse ftps check v2\n"
+              report("Update and verify file", "PASS")
+              phase = "RENAME"
+              ftp.rename("probe.txt","renamed.txt")
+              assert get_file("renamed.txt") == b"pse ftps check v2\n"
+              report("Rename and verify file", "PASS")
+              phase = "DELETE"
+              ftp.delete("renamed.txt")
+              report("Delete file", "PASS")
+              success = True
+          except Exception as e:
+              report(phase, "FAIL_" + reason(e))
+          finally:
+              if created:
+                  try:
+                      ftp.cwd(root)
+                      ftp.cwd(directory)
+                      for file in files:
+                          try: ftp.delete(file)
+                          except ftplib.error_perm as e:
+                              if not str(e).startswith("550"): raise
+                      ftp.cwd(root)
+                      ftp.rmd(directory)
+                      assert directory not in names(ftp)
+                      report("Cleanup and absence verification", "PASS")
+                  except Exception as e:
+                      report("Cleanup", "FAIL_" + reason(e))
+                      report("Isolated directory requiring cleanup", directory)
+                      success = False
+              if ftp:
+                  try: ftp.close()
+                  except Exception: pass
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("## Direct FTPS write check\n\n" + "\n".join("- " + line for line in checks) + "\n")
+          if not success:
+              raise SystemExit(1)
+          PY
