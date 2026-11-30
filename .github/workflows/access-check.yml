@@ -8,7 +8,7 @@ permissions: {}
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 5
     steps:
       - name: Check encrypted hosting access and CMS login
         env:
@@ -29,30 +29,108 @@ jobs:
               print(line, flush=True)
           def present(*names):
               return all(os.getenv(n) for n in names)
+          import socket, ipaddress, io
+          def tls_detail(exc):
+              if isinstance(exc, ssl.SSLCertVerificationError):
+                  labels = {9:"NOT_YET_VALID",10:"EXPIRED",18:"SELF_SIGNED",19:"SELF_SIGNED_CHAIN",20:"ISSUER_NOT_TRUSTED",21:"CHAIN_INCOMPLETE",62:"HOSTNAME_MISMATCH",64:"IP_MISMATCH"}
+                  return "CERT_" + labels.get(exc.verify_code, "VERIFY_CODE_" + str(exc.verify_code))
+              if isinstance(exc, ssl.SSLError):
+                  return "TLS_" + re.sub(r"[^A-Z0-9_]", "", str(exc.reason or "NEGOTIATION_FAILED").upper())[:80]
+              if isinstance(exc, ftplib.error_perm):
+                  return "FTP_REPLY_" + (str(exc)[:3] if str(exc)[:3].isdigit() else "PERMISSION")
+              return type(exc).__name__
+          class ImplicitFTP(ftplib.FTP_TLS):
+              def connect(self, host="", port=0, timeout=-999, source_address=None):
+                  if host: self.host = host
+                  if port > 0: self.port = port
+                  if timeout != -999: self.timeout = timeout
+                  if source_address is not None: self.source_address = source_address
+                  raw = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+                  try:
+                      self.af = raw.family
+                      self.sock = self.context.wrap_socket(raw, server_hostname=self.host)
+                      self.file = self.sock.makefile("r", encoding=self.encoding)
+                      self.welcome = self.getresp()
+                      return self.welcome
+                  except Exception:
+                      raw.close()
+                      raise
+          def safe_ftp(host, port, implicit):
+              ctx = ssl.create_default_context()
+              ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+              klass = ImplicitFTP if implicit else ftplib.FTP_TLS
+              ftp = klass(context=ctx, timeout=15)
+              phase = "CONNECT_TLS" if implicit else "CONNECT"
+              try:
+                  ftp.connect(host, port)
+                  if not implicit:
+                      phase = "AUTH_TLS"
+                      ftp.auth()
+                  report("FTPS verified TLS", "PASS")
+                  phase = "LOGIN"
+                  ftp.login(os.environ["FTP_USERNAME"], os.environ["FTP_PASSWORD"])
+                  report("FTPS login", "PASS")
+                  phase = "PROTECTED_DATA"
+                  ftp.prot_p()
+                  origin = ftp.pwd()
+                  names = {n.rstrip("/").split("/")[-1] for n in ftp.nlst()}
+                  report("FTPS directory read", "PASS")
+                  phase = "CMS_ROOT"
+                  found = False
+                  for candidate in (".", "public_html", "domains/pse.vn/public_html", "pse.vn/public_html", "www"):
+                      try:
+                          ftp.cwd(origin)
+                          if candidate != ".": ftp.cwd(candidate)
+                          children = {n.rstrip("/").split("/")[-1] for n in ftp.nlst()}
+                          if {"administrator", "configuration.php"} <= children:
+                              found = True
+                              report("FTPS Joomla root", "PASS")
+                              try:
+                                  data = io.BytesIO()
+                                  def receive(chunk):
+                                      if data.tell() + len(chunk) > 256000: raise ValueError("Manifest too large")
+                                      data.write(chunk)
+                                  ftp.retrbinary("RETR administrator/manifests/files/joomla.xml", receive)
+                                  report("FTPS source file read", "PASS" if b"<extension" in data.getvalue() else "NOT_CONFIRMED")
+                              except Exception as exc:
+                                  report("FTPS source file read", tls_detail(exc))
+                              break
+                      except ftplib.error_perm:
+                          continue
+                  if not found: report("FTPS Joomla root", "NOT_FOUND_IN_STANDARD_PATHS")
+                  return True, None
+              except Exception as exc:
+                  report("FTPS diagnostic", phase + "_" + tls_detail(exc))
+                  return False, (phase, exc)
+              finally:
+                  try: ftp.close()
+                  except Exception: pass
           if present("FTP_SERVER", "FTP_USERNAME", "FTP_PASSWORD"):
               report("Hosting secrets", "PRESENT")
               try:
                   raw = os.environ["FTP_SERVER"].strip()
                   server = urllib.parse.urlsplit(raw if "://" in raw else "//" + raw)
                   host, port = server.hostname, server.port or 21
-                  if not host or port == 990 or server.scheme not in ("", "ftp", "ftps"):
+                  if not host or server.scheme not in ("", "ftp", "ftps") or server.username or server.password:
                       report("FTPS", "UNSUPPORTED_SERVER_FORMAT_OR_PROTOCOL")
                   else:
-                      with ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=20) as ftp:
-                          ftp.connect(host, port)
-                          ftp.login(os.environ["FTP_USERNAME"], os.environ["FTP_PASSWORD"])
-                          ftp.prot_p()
-                          report("FTPS login", "PASS")
-                          ftp.pwd()
-                          names = {n.rstrip("/").split("/")[-1] for n in ftp.nlst()}
-                          report("FTPS directory read", "PASS")
-                          report("CMS files in FTP login directory", "JOOMLA_MARKERS" if {"administrator", "configuration.php"} <= names else "NOT_CONFIRMED")
-              except ftplib.error_perm:
-                  report("FTPS", "PERMISSION_OR_AUTH_FAILURE")
-              except ssl.SSLError:
-                  report("FTPS", "TLS_VALIDATION_OR_NEGOTIATION_FAILURE")
-              except Exception as e:
-                  report("FTPS", "FAILED_" + type(e).__name__)
+                      implicit = port == 990
+                      report("FTPS mode", "IMPLICIT" if implicit else "EXPLICIT")
+                      ok, failure = safe_ftp(host, port, implicit)
+                      # Only retry an alternate identity if it is this project's known
+                      # domain, DNS resolves to exactly the same single address set,
+                      # and its certificate is independently validated before login.
+                      if not ok and failure and failure[0] in ("AUTH_TLS","CONNECT_TLS") and isinstance(failure[1], ssl.SSLCertVerificationError) and failure[1].verify_code in (62,64) and host.lower() != "pse.vn":
+                          def addresses(name):
+                              return {ipaddress.ip_address(x[4][0]) for x in socket.getaddrinfo(name, port, type=socket.SOCK_STREAM)}
+                          a, b = addresses(host), addresses("pse.vn")
+                          if a and a == b and all(x.is_global for x in a):
+                              report("FTPS alternate identity", "SAME_ENDPOINT_RETRY_PSE_VN")
+                              safe_ftp("pse.vn", port, implicit)
+                          else:
+                              report("FTPS alternate identity", "NO_SAFE_SAME_ENDPOINT_MATCH")
+              except Exception as exc:
+                  report("FTPS setup", tls_detail(exc))
           else:
               report("Hosting secrets", "MISSING")
           class Forms(HTMLParser):
@@ -112,6 +190,38 @@ jobs:
                           logout = bool(re.search(r"task(?:=|%3d)(?:user\.)?logout|wp-login\.php\?action=logout|com_login[^\s\"'<>]{0,100}logout", lower))
                           dashboard = ("option=com_cpanel" in lower or "option=com_content" in lower or "option=com_users" in lower or "wp-admin-bar-logout" in lower)
                           report("CMS login", "PASS_DASHBOARD" if logout and dashboard and not still_login else "NOT_CONFIRMED_LOGIN_OR_MFA")
+                          if logout and dashboard and not still_login:
+                              for label, route, markers in (
+                                  ("Articles", "option=com_content&view=articles", ("com_content","view=articles","article")),
+                                  ("Menus", "option=com_menus&view=menus", ("com_menus","view=menus","menu")),
+                                  ("Users", "option=com_users&view=users", ("com_users","view=users","user")),
+                                  ("Templates", "option=com_templates&view=styles", ("com_templates","view=styles","style")),
+                                  ("Extensions", "option=com_installer&view=manage", ("com_installer","view=manage","extension")),
+                                  ("Global configuration", "option=com_config", ("com_config","global configuration","configuration")),
+                              ):
+                                  try:
+                                      target = "https://pse.vn/administrator/index.php?" + route
+                                      dest, page = read(opener, target)
+                                      lower_page = page.lower()
+                                      p3 = Forms()
+                                      p3.feed(page)
+                                      login_page = any(i.get("type","").lower()=="password" for f in p3.forms for i in f["fields"])
+                                      denied = any(x in lower_page for x in ("you are not authorised to view", "you are not authorized to view", "you do not have permission", "không có quyền truy cập", "không được phép truy cập"))
+                                      expected = urllib.parse.parse_qs(urllib.parse.urlsplit(target).query)
+                                      actual = urllib.parse.parse_qs(urllib.parse.urlsplit(dest).query)
+                                      route_matches = all(actual.get(k) == v for k,v in expected.items())
+                                      # A dashboard menu alone cannot prove component access;
+                                      # require route retention and the component's own admin form.
+                                      own_form = any(
+                                          (urllib.parse.parse_qs(urllib.parse.urlsplit(urllib.parse.urljoin(dest, f["action"])).query).get("option") == expected.get("option"))
+                                          or any(i.get("name")=="option" and i.get("value")==expected["option"][0] for i in f["fields"])
+                                          for f in p3.forms)
+                                      report("CMS " + label, "DENIED_OR_LOGIN" if denied or login_page else "PASS_COMPONENT_FORM" if route_matches and own_form else "ROUTE_REACHED_NOT_CONFIRMED" if route_matches else "REDIRECTED_NOT_CONFIRMED")
+                                  except HTTPError as exc:
+                                      report("CMS " + label, "HTTP_" + str(exc.code))
+                                  except Exception as exc:
+                                      report("CMS " + label, "FAILED_" + type(exc).__name__)
+
               except HTTPError as e:
                   report("CMS", "HTTP_" + str(e.code))
               except Exception as e:
