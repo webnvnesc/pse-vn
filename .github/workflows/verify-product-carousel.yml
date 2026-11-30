@@ -1,0 +1,96 @@
+name: Verify product carousel in Chromium
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/verify-product-carousel.yml'
+permissions: {}
+jobs:
+  browser:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install Chromium browser test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -q playwright
+          python -m playwright install chromium
+      - name: Verify actual banner loading, manual navigation and autoplay
+        run: |
+          python - <<'PY'
+          import json,time
+          from playwright.sync_api import sync_playwright
+          url="https://pse.vn/hoat-dong-kinh-doanh/san-pham/phan-bon-sinh-hoc.html"
+          second="phu-my-xanh-def.webp"
+          first="phan-bon-phu-my.webp"
+          selector=".pse-product-banners"
+          def emit(label,data):
+              print(label+": "+json.dumps(data,ensure_ascii=False),flush=True)
+          def state(page):
+              return page.evaluate("""() => {
+                const box=document.querySelector('.pse-product-banners');
+                if(!box)return {present:false};
+                const t=box.querySelector('.pse-banner-track'), rect=t.getBoundingClientRect();
+                return {present:true,ready:box.getAttribute('data-pse-ready'),visibility:document.visibilityState,
+                  reduced:matchMedia('(prefers-reduced-motion: reduce)').matches,hover:box.matches(':hover'),
+                  focused:box.contains(document.activeElement),scroll:t.scrollLeft,trackWidth:t.clientWidth,scrollWidth:t.scrollWidth,
+                  trackOverflow:getComputedStyle(t).overflowX,trackDisplay:getComputedStyle(t).display,
+                  controls:box.querySelectorAll('.pse-banner-arrow').length,
+                  dots:Array.from(box.querySelectorAll('.pse-banner-dot')).map(d=>d.getAttribute('aria-current')),
+                  slides:Array.from(box.querySelectorAll('.pse-banner-slide img')).map(im=>{
+                    const r=im.getBoundingClientRect(), p=im.parentElement;
+                    return {file:im.getAttribute('src').split('/').pop(),loaded:im.complete&&im.naturalWidth>0,natural:[im.naturalWidth,im.naturalHeight],width:r.width,height:r.height,
+                      overlap:Math.max(0,Math.min(r.right,rect.right)-Math.max(r.left,rect.left))/Math.max(1,rect.width),
+                      display:getComputedStyle(p).display,visibility:getComputedStyle(p).visibility,opacity:getComputedStyle(p).opacity,hidden:p.getAttribute('aria-hidden')};
+                  })};
+              }""")
+          def visible(s,name):
+              return any(x["file"]==name and x["loaded"] and x["overlap"]>.9 and x["display"]!="none" and x["visibility"]!="hidden" and float(x["opacity"])>.9 for x in s.get("slides",[]))
+          def wait_visible(page,name,timeout=12):
+              start=time.monotonic()
+              while time.monotonic()-start<timeout:
+                  s=state(page)
+                  if visible(s,name):return s
+                  page.wait_for_timeout(250)
+              return state(page)
+          failures=[]
+          with sync_playwright() as p:
+              browser=p.chromium.launch(headless=True)
+              for label,width,height in [("desktop",1440,900),("mobile",390,844)]:
+                  page=browser.new_page(viewport={"width":width,"height":height},reduced_motion="no-preference")
+                  errors=[];responses={}
+                  page.on("pageerror",lambda e:errors.append(str(e)[:160]))
+                  def response(r):
+                      if "/images/pse-product-banners/" in r.url:responses[r.url.split("/")[-1]]=r.status
+                  page.on("response",response)
+                  try:
+                      page.goto(url+"?pse_carousel_qa=1",wait_until="domcontentloaded",timeout=55000)
+                      page.locator(selector).wait_for(timeout=15000)
+                      page.locator(selector).scroll_into_view_if_needed()
+                      page.mouse.move(0,0)
+                      page.wait_for_function("""() => Array.from(document.querySelectorAll('.pse-banner-slide img')).length===2 && Array.from(document.querySelectorAll('.pse-banner-slide img')).every(i=>i.complete && i.naturalWidth>0)""",timeout=20000)
+                      page.wait_for_timeout(350)
+                      initial=state(page);emit(label+" initial",initial);emit(label+" asset responses",responses)
+                      if not initial.get("ready") or initial.get("controls")!=2:
+                          failures.append(label+": slider JS not initialized");continue
+                      if not visible(initial,first):failures.append(label+": first image not visible")
+                      auto=wait_visible(page,second,12);emit(label+" autoplay",auto)
+                      if not visible(auto,second):failures.append(label+": automatic slide did not show second banner")
+                      page.locator(selector+" .pse-banner-dot").nth(0).click(timeout=5000)
+                      prev=wait_visible(page,first,4);emit(label+" first dot",prev)
+                      if not visible(prev,first):failures.append(label+": first dot failed")
+                      page.locator(selector+" .pse-banner-next").click(timeout=5000)
+                      nxt=wait_visible(page,second,4);emit(label+" next arrow",nxt)
+                      if not visible(nxt,second):failures.append(label+": next arrow failed")
+                      page.locator(selector+" .pse-banner-prev").click(timeout=5000)
+                      ret=wait_visible(page,first,4);emit(label+" prev arrow",ret)
+                      if not visible(ret,first):failures.append(label+": previous arrow failed")
+                  except Exception as e:
+                      emit(label+" browser failure",{"type":type(e).__name__,"state":state(page)})
+                      failures.append(label+": "+type(e).__name__)
+                  finally:
+                      emit(label+" page errors",errors)
+                      page.close()
+              browser.close()
+          emit("Browser verification failures",failures)
+          if failures:raise SystemExit(1)
+          PY
