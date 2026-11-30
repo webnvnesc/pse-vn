@@ -1,0 +1,301 @@
+name: Repair carousel visibility and purge Joomla page cache
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/fix-product-carousel.yml'
+permissions: {}
+concurrency:
+  group: pse-product-banner-publish
+  cancel-in-progress: false
+jobs:
+  fix:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Deploy carousel v2 over FTPS and invalidate stale page cache
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os,ssl,ftplib,io,re,time,subprocess,tempfile,hashlib,json
+          import urllib.parse as U,urllib.request as R,urllib.error as E
+          from pathlib import PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          base="https://pse.vn"
+          prefix="/hoat-dong-kinh-doanh/san-pham/"
+          slugs=["nhom-phan-don-va-phan-phuc-hop-phu-my","nhom-phan-hon-hop-npk-phu-my","huu-co-phu-my","phan-bon-sinh-hoc","nhom-san-pham-ure-nguyen-lieu-cho-san-xuat-cong-nghiep","dam-phu-my","huong-dan-su-dung-phan-bon"]
+          urls=[base+prefix+s+".html" for s in slugs]
+          sample=urls[3]
+          def log(k,v):print(k+": "+str(v),flush=True)
+          def probe(url):
+              try:
+                  q=R.Request(url,headers={"User-Agent":"Mozilla/5.0 (compatible; PSE production check)"})
+                  with R.urlopen(q,timeout=25) as r:
+                      b=r.read(3000000)
+                      headers={k:r.headers.get(k) for k in ("Age","Cache-Control","X-Cache","X-LiteSpeed-Cache","CF-Cache-Status","Via","Vary") if r.headers.get(k)}
+                      return {"status":r.status,"banner":b"pse-product-banners" in b,"v2":b"banner-v2.js" in b and b"banner-v2.css" in b,"images":b"phu-my-xanh-def.webp" in b and b"phan-bon-phu-my.webp" in b,"headers":headers}
+              except E.HTTPError as e:return {"status":e.code}
+              except Exception as e:return {"error":type(e).__name__}
+          with ThreadPoolExecutor(max_workers=2) as pool:
+              before=list(pool.map(probe,[sample,sample+"?utm_source=chatgpt.com"]))
+          log("Before canonical",json.dumps(before[0]))
+          log("Before UTM",json.dumps(before[1]))
+          raw=os.environ["FTP_SERVER"].strip();s=U.urlsplit(raw if "://" in raw else "//"+raw)
+          assert s.hostname and (s.port or 21)!=990 and s.scheme in ("","ftp","ftps") and not s.username and not s.password
+          ctx=ssl.create_default_context();ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+          for attempt in range(2):
+              ftp=ftplib.FTP_TLS(context=ctx,timeout=30)
+              try:ftp.connect(s.hostname,s.port or 21);ftp.auth();break
+              except Exception:
+                  ftp.close()
+                  if attempt:raise
+                  time.sleep(2)
+          ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]);ftp.prot_p()
+          def names():return {PurePosixPath(n.rstrip("/")).name for n in ftp.nlst()}
+          def read(path,cap=4000000):
+              out=io.BytesIO()
+              def recv(c):
+                  if out.tell()+len(c)>cap:raise ValueError("File too large")
+                  out.write(c)
+              ftp.retrbinary("RETR "+path,recv);return out.getvalue()
+          origin=ftp.pwd()
+          for candidate in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+              try:
+                  ftp.cwd(origin)
+                  if candidate!=".":ftp.cwd(candidate)
+                  if {"administrator","configuration.php"}<=names():break
+              except ftplib.error_perm:continue
+          else:raise RuntimeError("Cannot confirm Joomla root")
+          root=ftp.pwd()
+          def put(path,data,replace=None):
+              ftp.cwd(root)
+              folder,file=path.rsplit("/",1);ftp.cwd(folder)
+              existing=names()
+              if file in existing:
+                  current=read(file)
+                  if current==data:
+                      log("Already correct",path);ftp.cwd(root);return
+                  assert replace is not None and current==replace,"Existing file changed unexpectedly"
+              else:assert replace is None,"Expected existing file absent"
+              ext=".php" if file.endswith(".php") else ".tmp"
+              tmp=".pse-carousel-"+os.environ["GITHUB_RUN_ID"]+"-"+file+ext
+              assert tmp not in existing
+              try:
+                  ftp.storbinary("STOR "+tmp,io.BytesIO(data))
+                  assert read(tmp)==data
+                  ftp.rename(tmp,file)
+                  assert read(file)==data
+              finally:
+                  if tmp in names():ftp.delete(tmp)
+              ftp.cwd(root)
+              log("FTPS deployed",path)
+          css=r"""
+          .pse-product-banners { position:relative; box-sizing:border-box; width:100%; max-width:100%; clear:both; margin:14px 0 24px; }
+          .pse-product-banners .pse-banner-track { display:flex; overflow-x:auto; scroll-snap-type:x mandatory; width:100%; padding:0; margin:0; position:relative; }
+          .pse-product-banners .pse-banner-slide { flex:0 0 100%; width:100%; min-width:0; margin:0; scroll-snap-align:start; }
+          .pse-product-banners .pse-banner-slide img { display:block; width:100% !important; max-width:100%; height:auto !important; aspect-ratio:2 / 1; object-fit:contain; padding:0; border:0; margin:0; }
+          .pse-product-banners.pse-ready .pse-banner-track { overflow:hidden; }
+          .pse-product-banners .pse-banner-arrow { position:absolute; top:50%; transform:translateY(-50%); z-index:2; border:1px solid rgba(255,255,255,.7); background:rgba(0,0,0,.48); color:white; width:38px; height:38px; line-height:34px; text-align:center; font:normal 28px/34px Arial,sans-serif; border-radius:50%; padding:0; cursor:pointer; }
+          .pse-product-banners .pse-banner-prev { left:10px; }
+          .pse-product-banners .pse-banner-next { right:10px; }
+          .pse-product-banners .pse-banner-window { position:relative; }
+          .pse-product-banners .pse-banner-nav { display:flex; align-items:center; justify-content:center; gap:5px; margin-top:7px; min-height:30px; }
+          .pse-product-banners .pse-banner-dot { box-sizing:border-box; width:27px; height:27px; padding:0; border:0; background:transparent; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
+          .pse-product-banners .pse-banner-dot:after { content:""; display:block; width:9px; height:9px; border-radius:50%; background:#b3b3b3; }
+          .pse-product-banners .pse-banner-dot[aria-current="true"]:after { background:#287000; width:11px; height:11px; }
+          .pse-product-banners .pse-banner-pause { margin-left:4px; padding:4px 7px; color:#285b20; background:#fff; border:1px solid #bbb; border-radius:3px; font:12px/18px Arial,sans-serif; cursor:pointer; }
+          .pse-product-banners button:focus { outline:2px solid #287000; outline-offset:2px; }
+          @media(max-width:480px) { .pse-product-banners { margin:10px 0 18px; } .pse-product-banners .pse-banner-arrow { width:30px; height:30px; font-size:22px; line-height:26px; } .pse-product-banners .pse-banner-prev { left:5px; } .pse-product-banners .pse-banner-next { right:5px; } }
+
+          /* V2: use actual visibility, not scrollLeft/scroll-snap. */
+          .pse-product-banners.pse-ready .pse-banner-track { display:block !important; overflow:hidden !important; scroll-snap-type:none !important; }
+          .pse-product-banners.pse-ready .pse-banner-slide { width:100% !important; max-width:100% !important; }
+          .pse-product-banners.pse-ready .pse-banner-slide[aria-hidden="true"] { display:none !important; }
+          .pse-product-banners.pse-ready .pse-banner-slide[aria-hidden="false"] { display:block !important; }
+          """
+          js=r"""
+          (function () {
+            'use strict';
+            function start() {
+              var boxes=document.querySelectorAll('.pse-product-banners');
+              for(var z=0;z<boxes.length;z++)setup(boxes[z]);
+            }
+            function setup(box) {
+              if(box.getAttribute('data-pse-ready')==='1')return;
+              var track=box.querySelector('.pse-banner-track'), slides=box.querySelectorAll('.pse-banner-slide');
+              if(!track||slides.length<2)return;
+              var index=0, paused=false, hovering=false, focused=false, timer=null;
+              var reduce=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+              var viewport=document.createElement('div');viewport.className='pse-banner-window';
+              track.parentNode.insertBefore(viewport,track);viewport.appendChild(track);
+              function button(cls,label,text) {var b=document.createElement('button');b.type='button';b.className=cls;b.setAttribute('aria-label',label);b.textContent=text;return b;}
+              var prev=button('pse-banner-arrow pse-banner-prev','Banner trước','‹'), next=button('pse-banner-arrow pse-banner-next','Banner sau','›');
+              viewport.appendChild(prev);viewport.appendChild(next);
+              var nav=document.createElement('div');nav.className='pse-banner-nav';
+              var dots=[];
+              function go(n,animate) {
+                index=(n+slides.length)%slides.length;
+                track.scrollLeft=0;
+                for(var i=0;i<slides.length;i++){
+                  var active=i===index;
+                  dots[i].setAttribute('aria-current',active?'true':'false');
+                  slides[i].setAttribute('aria-hidden',active?'false':'true');
+                  slides[i].style.setProperty('display',active?'block':'none','important');
+                }
+              }
+              function stop(){if(timer!==null){window.clearInterval(timer);timer=null;}}
+              function sync(){stop();if(!paused&&!reduce&&!hovering&&!focused&&!document.hidden)timer=window.setInterval(function(){go(index+1,true);},7000);}
+              for(var i=0;i<slides.length;i++){
+                (function(j){var d=button('pse-banner-dot','Hiển thị banner '+(j+1),'');d.addEventListener('click',function(){go(j,true);sync();});dots.push(d);nav.appendChild(d);})(i);
+              }
+              var toggle=button('pse-banner-pause','Tạm dừng tự chuyển banner','Tạm dừng');
+              if(!reduce){nav.appendChild(toggle);toggle.addEventListener('click',function(){paused=!paused;toggle.textContent=paused?'Tiếp tục':'Tạm dừng';toggle.setAttribute('aria-label',paused?'Tiếp tục tự chuyển banner':'Tạm dừng tự chuyển banner');sync();});}
+              box.appendChild(nav);
+              prev.addEventListener('click',function(){go(index-1,true);sync();});
+              next.addEventListener('click',function(){go(index+1,true);sync();});
+              box.addEventListener('mouseenter',function(){hovering=true;sync();});
+              box.addEventListener('mouseleave',function(){hovering=false;sync();});
+              box.addEventListener('focusin',function(){focused=true;sync();});
+              box.addEventListener('focusout',function(){window.setTimeout(function(){focused=box.contains(document.activeElement);sync();},0);});
+              document.addEventListener('visibilitychange',sync);
+              window.addEventListener('resize',function(){go(index,false);});
+              box.className+=' pse-ready';box.setAttribute('data-pse-ready','1');box.setAttribute('data-pse-version','2');go(0,false);sync();
+            }
+            if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+          }());
+          """
+          override_path="templates/esc_normal/html/com_content/article/default.php"
+          try:
+              ftp.cwd(root)
+              original=read(override_path)
+              assert b"PSE_PRODUCT_BANNER_OVERRIDE_V1" in original
+              old_css=b"/images/pse-product-banners/banner.css?v=1"
+              old_js=b"/images/pse-product-banners/banner.js?v=1"
+              new_css=b"/images/pse-product-banners/banner-v2.css"
+              new_js=b"/images/pse-product-banners/banner-v2.js"
+              if old_css in original and old_js in original:
+                  assert original.count(old_css)==original.count(old_js)==1
+                  replacement=original.replace(old_css,new_css).replace(old_js,new_js)
+              else:
+                  assert original.count(new_css)==original.count(new_js)==1
+                  replacement=original
+              with tempfile.NamedTemporaryFile(suffix=".php") as f:
+                  f.write(replacement);f.flush()
+                  assert subprocess.run(["php","-l",f.name],capture_output=True,timeout=10).returncode==0
+              log("PHP lint","PASS")
+              put("images/pse-product-banners/banner-v2.css",css.encode("utf-8"))
+              put("images/pse-product-banners/banner-v2.js",js.encode("utf-8"))
+              put(override_path,replacement,replace=original)
+              ftp.cwd(root)
+              # Only inspect known cache configuration keys; never log credentials.
+              config=read("configuration.php")
+              def conf(key):
+                  m=re.search(rb'\$'+key.encode()+rb'\s*=\s*([\'"])(.*?)\1\s*;',config)
+                  return m.group(2).decode("utf-8","replace") if m else ""
+              handler=conf("cache_handler")
+              configured=conf("cache_path")
+              log("Joomla cache handler",handler if handler in ("file","redis","memcache","memcached","apc","apcu","") else "OTHER")
+              log("Custom cache path configured",bool(configured))
+              # Page cache files are disposable. Only delete files with the exact
+              # Joomla page-cache naming pattern, within the site's known cache/page.
+              removed=0;other=0
+              dirs=["cache/page"]
+              if configured:
+                  if configured==root.rstrip("/")+"/cache":pass
+                  elif configured==root.rstrip("/")+"/cache/":pass
+                  else:log("Custom cache location","Not touched automatically")
+              for d in dirs:
+                  ftp.cwd(root)
+                  try:ftp.cwd(d)
+                  except ftplib.error_perm:
+                      log("Cache group "+d,"NOT_PRESENT");continue
+                  files=names()
+                  for f in sorted(files):
+                      if re.fullmatch(r"[0-9a-fA-F]{32}-cache-page-[0-9a-fA-F]{32}\.php",f):
+                          ftp.delete(f);removed+=1
+                      elif f not in ("index.html","index.php",".htaccess",".",".."):other+=1
+                  log("Joomla page cache group",json.dumps({"deleted":removed,"unrecognized_untouched":other,"remaining_matched":sum(bool(re.fullmatch(r"[0-9a-fA-F]{32}-cache-page-[0-9a-fA-F]{32}\.php",x)) for x in names())}))
+              log("Page cache files removed",removed)
+          finally:
+              try:ftp.close()
+              except Exception:pass
+          with ThreadPoolExecutor(max_workers=5) as pool:
+              results=list(pool.map(probe,urls+[sample+"?utm_source=chatgpt.com",base+"/",base+"/lien-he.html"]))
+          for url,res in zip(urls+[sample+"?utm_source=chatgpt.com",base+"/",base+"/lien-he.html"],results):
+              log("After "+U.urlsplit(url).path+(" UTM" if "?" in url else ""),json.dumps(res))
+          ok=sum(bool(r.get("status")==200 and r.get("banner") and r.get("v2") and r.get("images")) for r in results[:7])
+          log("Canonical HTML pages confirmed",str(ok)+"/7")
+          log("UTM HTML confirmed",bool(results[7].get("v2") and results[7].get("images")))
+          if ok!=7 or not results[7].get("v2") or any(r.get("banner") for r in results[8:]):
+              log("HTML verification","INCOMPLETE: browser QA will still run")
+          PY
+      - name: Install Chromium browser test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -q playwright
+          python -m playwright install chromium
+      - name: Verify actual banner rendering on canonical URLs and UTM
+        run: |
+          python - <<'PY'
+          import time,json
+          from playwright.sync_api import sync_playwright
+          url="https://pse.vn/hoat-dong-kinh-doanh/san-pham/phan-bon-sinh-hoc.html"
+          def log(k,v):print(k+": "+json.dumps(v,ensure_ascii=False),flush=True)
+          first="phan-bon-phu-my.webp";second="phu-my-xanh-def.webp";selector=".pse-product-banners"
+          def state(page):
+              return page.evaluate("""() => {
+                const box=document.querySelector('.pse-product-banners');if(!box)return {present:false};
+                const track=box.querySelector('.pse-banner-track'),rect=track.getBoundingClientRect();
+                return {present:true,version:box.getAttribute('data-pse-version'),ready:box.getAttribute('data-pse-ready'),
+                height:rect.height,width:rect.width,controls:box.querySelectorAll('.pse-banner-arrow').length,
+                dots:Array.from(box.querySelectorAll('.pse-banner-dot')).map(d=>d.getAttribute('aria-current')),
+                slides:Array.from(box.querySelectorAll('.pse-banner-slide img')).map(i=>{
+                  const p=i.parentElement,r=i.getBoundingClientRect(),style=getComputedStyle(p);
+                  return {file:i.getAttribute('src').split('/').pop(),loaded:i.complete&&i.naturalWidth>0,display:style.display,aria:p.getAttribute('aria-hidden'),width:r.width,height:r.height,overlap:Math.max(0,Math.min(r.right,rect.right)-Math.max(r.left,rect.left))/Math.max(1,rect.width)};
+                })};
+              }""")
+          def visible(s,name):
+              return any(x["file"]==name and x["loaded"] and x["display"]!="none" and x["aria"]=="false" and x["overlap"]>.95 and x["height"]>0 for x in s.get("slides",[]))
+          def wait(page,name,timeout):
+              until=time.monotonic()+timeout
+              while time.monotonic()<until:
+                  st=state(page)
+                  if visible(st,name):return st
+                  page.wait_for_timeout(200)
+              return state(page)
+          failures=[]
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for label,width,height,link in [("desktop canonical",1440,900,url),("mobile canonical",390,844,url),("desktop UTM",1440,900,url+"?utm_source=chatgpt.com")]:
+                  page=browser.new_page(viewport={"width":width,"height":height},reduced_motion="no-preference")
+                  errors=[];page.on("pageerror",lambda e:errors.append(str(e)[:160]))
+                  try:
+                      page.goto(link,wait_until="domcontentloaded",timeout=45000)
+                      page.locator(selector).wait_for(timeout=12000)
+                      page.locator(selector).scroll_into_view_if_needed();page.mouse.move(0,0)
+                      page.wait_for_function("""() => document.querySelector('.pse-product-banners')?.getAttribute('data-pse-version')==='2' && Array.from(document.querySelectorAll('.pse-banner-slide img')).length===2 && Array.from(document.querySelectorAll('.pse-banner-slide img')).every(i=>i.complete&&i.naturalWidth>0)""",timeout=16000)
+                      initial=wait(page,first,2);log(label+" initial",initial)
+                      assert visible(initial,first),"initial"
+                      auto=wait(page,second,12);log(label+" autoplay",auto)
+                      assert visible(auto,second),"autoplay"
+                      assert abs(auto["height"]-initial["height"])<2,"height changed"
+                      page.locator(selector+" .pse-banner-dot").nth(0).click(timeout=5000)
+                      assert visible(wait(page,first,4),first),"first dot"
+                      page.locator(selector+" .pse-banner-next").click(timeout=5000)
+                      assert visible(wait(page,second,4),second),"next"
+                      page.locator(selector+" .pse-banner-prev").click(timeout=5000)
+                      assert visible(wait(page,first,4),first),"previous"
+                      page.locator(selector+" .pse-banner-dot").nth(1).click(timeout=5000)
+                      assert visible(wait(page,second,4),second),"second dot"
+                      log(label+" result","PASS: autoplay, both dots, both arrows, same height")
+                  except Exception as e:
+                      log(label+" failure",{"type":type(e).__name__,"message":str(e)[:200],"state":state(page)})
+                      failures.append(label)
+                  finally:
+                      log(label+" page errors",errors);page.close()
+              browser.close()
+          log("Browser failures",failures)
+          if failures:raise SystemExit(1)
+          PY
