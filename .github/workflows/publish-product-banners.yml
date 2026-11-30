@@ -1,0 +1,459 @@
+name: Publish product banners to Joomla
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/publish-product-banners.yml'
+permissions: {}
+concurrency:
+  group: pse-product-banner-publish
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 9
+    steps:
+      - name: Create scoped native Joomla module and article template override via FTPS
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib,ssl,os,io,re,time,hashlib,json,unicodedata,subprocess,shutil,tempfile
+          import urllib.parse as U,urllib.request as R,urllib.error as E,http.cookiejar
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          base="https://pse.vn"
+          prefix="/hoat-dong-kinh-doanh/san-pham/"
+          products={
+            "nhom-phan-don-va-phan-phuc-hop-phu-my":"Nhóm phân đơn và phân phức hợp Phú Mỹ",
+            "nhom-phan-hon-hop-npk-phu-my":"Nhóm phân hỗn hợp NPK Phú Mỹ",
+            "huu-co-phu-my":"Hữu cơ Phú Mỹ",
+            "phan-bon-sinh-hoc":"Phân bón sinh học",
+            "nhom-san-pham-ure-nguyen-lieu-cho-san-xuat-cong-nghiep":"Nhóm sản phẩm ure nguyên liệu cho sản xuất công nghiệp",
+            "dam-phu-my":"Đạm Phú Mỹ",
+            "huong-dan-su-dung-phan-bon":"Hướng dẫn sử dụng phân bón"
+          }
+          targets=[prefix+s+".html" for s in products]
+          position="pse-product-banner"
+          module_title="Banner san pham Phu My"
+          asset_path="/images/pse-product-banners/"
+          marker="pse-product-banners"
+          def log(k,v):print(k+": "+str(v),flush=True)
+          def safe(url):
+              p=U.urlsplit(url)
+              return p.scheme=="https" and p.hostname=="pse.vn" and p.port in (None,443) and not p.username and not p.password
+          class Redirect(R.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,h,new):
+                  if not safe(new):raise ValueError("Untrusted redirect")
+                  return super().redirect_request(req,fp,code,msg,h,new)
+          def get(op,url,timeout=35):
+              assert safe(url)
+              for n in range(2):
+                  try:
+                      with op.open(R.Request(url,headers={"Cache-Control":"no-cache"}),timeout=timeout) as res:return res.geturl(),res.read(4000000)
+                  except Exception:
+                      if n:raise
+                      time.sleep(1)
+          class Node:
+              def __init__(self,t,a,p=None):
+                  self.tag=t;self.a=dict(a);self.parent=p;self.children=[];self.text=""
+              def content(self):return self.text+" ".join(x.content() for x in self.children)
+              def desc(self):return [self]+[z for c in self.children for z in c.desc()]
+              def ancestor(self,t):
+                  a=self.parent
+                  while a:
+                      if a.tag==t:return a
+                      a=a.parent
+              def cls(self,c):return c in self.a.get("class","").split()
+          class Doc(HTMLParser):
+              def __init__(self,data):
+                  super().__init__();self.root=Node("document",[]);self.stack=[self.root];self.feed(data.decode("utf-8","replace") if isinstance(data,bytes) else data)
+              def handle_starttag(self,t,a):
+                  x=Node(t,a,self.stack[-1]);self.stack[-1].children.append(x)
+                  if t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"):self.stack.append(x)
+              def handle_startendtag(self,t,a):self.stack[-1].children.append(Node(t,a,self.stack[-1]))
+              def handle_endtag(self,t):
+                  for i in range(len(self.stack)-1,0,-1):
+                      if self.stack[i].tag==t:self.stack=self.stack[:i];break
+              def handle_data(self,t):self.stack[-1].text+=t
+          def normalize(s):
+              return re.sub(r"\s+"," ",unicodedata.normalize("NFC",s)).strip().casefold()
+          def inputs(form):
+              data=[]
+              for x in form.desc():
+                  n=x.a.get("name");t=x.a.get("type","text").lower()
+                  if not n or "disabled" in x.a:continue
+                  if x.tag=="input":
+                      if t in ("button","submit","reset","file","image"):continue
+                      if t in ("checkbox","radio") and "checked" not in x.a:continue
+                      data.append((n,x.a.get("value","on" if t=="checkbox" else "")))
+                  elif x.tag=="textarea":data.append((n,x.content().strip()))
+                  elif x.tag=="select":
+                      opts=[y for y in x.desc() if y.tag=="option" and "disabled" not in y.a]
+                      selected=[y for y in opts if "selected" in y.a]
+                      if not selected and opts and "multiple" not in x.a:selected=opts[:1]
+                      for y in selected:data.append((n,y.a.get("value",y.content().strip())))
+              return data
+          def replace_field(data,name,value):
+              return [(k,v) for k,v in data if k!=name]+[(name,value)]
+          def admin_opener():
+              op=R.build_opener(Redirect(),R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              op.addheaders=[("User-Agent","Mozilla/5.0 (compatible; PSE owner module management)")]
+              end,b=get(op,base+"/administrator/")
+              f=next(x for x in Doc(b).root.desc() if x.tag=="form" and any(y.tag=="input" and y.a.get("type")=="password" for y in x.desc()))
+              fields=[y for y in f.desc() if y.tag=="input" and y.a.get("name")]
+              usr=next(y for y in fields if y.a["name"] in ("username","user","log","email"))
+              pwd=next(y for y in fields if y.a.get("type")=="password")
+              target=U.urljoin(end,f.a.get("action",""));assert safe(target)
+              data=replace_field(inputs(f),usr.a["name"],os.environ["CMS_USER"])
+              data=replace_field(data,pwd.a["name"],os.environ["CMS_PASSWORD"])
+              request=R.Request(target,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base})
+              with op.open(request,timeout=50) as res:b=res.read(4000000)
+              assert re.search(rb"task(?:=|%3[dD])(?:user\.)?logout",b,re.I),"Login dashboard not confirmed"
+              log("CMS login","PASS")
+              return op
+          def edit_form(b):
+              return next((f for f in Doc(b).root.desc() if f.tag=="form" and any(y.a.get("name")=="jform[title]" for y in f.desc()) and any(y.a.get("name")=="jform[content]" for y in f.desc())),None)
+          def module_menu_ids(f):
+              allnodes=f.desc()
+              checkboxes=[x for x in allnodes if x.tag=="input" and x.a.get("type")=="checkbox" and x.a.get("name")=="jform[assigned][]" and x.a.get("value","").isdigit()]
+              labels={x.a.get("for"):x for x in allnodes if x.tag=="label" and x.a.get("for")}
+              def title(c):
+                  lab=labels.get(c.a.get("id")) or c.ancestor("label")
+                  if lab:return normalize(lab.content())
+                  li=c.ancestor("li")
+                  if li:
+                      return normalize(" ".join(x.content() for x in li.children if x.tag not in ("ul","ol")))
+                  return ""
+              def parents(c):
+                  n=c.parent;out=[]
+                  while n:
+                      if n.tag=="li":
+                          local=[x for x in n.desc() if x.tag=="input" and x.a.get("name")=="jform[assigned][]" and x.ancestor("li") is n and x is not c]
+                          out.extend(title(x) for x in local)
+                      n=n.parent
+                  return out
+              selected=set()
+              for name in products.values():
+                  k=normalize(name)
+                  match=[x for x in checkboxes if title(x)==k or title(x).lstrip("-–— \u00a0")==k]
+                  under=[x for x in match if any(y=="sản phẩm" or y.endswith(" sản phẩm") for y in parents(x))]
+                  if len(under)==1:match=under
+                  if not match:
+                      candidates=[title(x) for x in checkboxes if k in title(x)]
+                      log("Unmatched menu",json.dumps({"title":name,"candidate_labels":candidates[:10]},ensure_ascii=False))
+                      raise RuntimeError("Cannot safely determine product menu assignment")
+                  if len(match)!=1:
+                      log("Ambiguous menu",json.dumps({"title":name,"matches":[{"id":x.a["value"],"parents":parents(x)} for x in match]},ensure_ascii=False))
+                      raise RuntimeError("Ambiguous menu assignment")
+                  selected.add(match[0].a["value"])
+                  log("Menu assignment",name+" -> "+match[0].a["value"])
+              assert len(selected)==7
+              return sorted(selected,key=int)
+          markup='<div class="pse-product-banners" role="region" aria-label="Giới thiệu sản phẩm Phú Mỹ"><div class="pse-banner-track"><div class="pse-banner-slide"><img src="'+asset_path+'phan-bon-phu-my.webp" width="1181" height="591" alt="Bộ phân bón Phú Mỹ" /></div><div class="pse-banner-slide"><img src="'+asset_path+'phu-my-xanh-def.webp" width="1400" height="700" alt="Phú Mỹ Xanh - dung dịch làm sạch khí thải động cơ diesel (DEF)" /></div></div></div>'
+          def create_module(op):
+              # The module list is checked first to make this workflow repeatable.
+              end,b=get(op,base+"/administrator/index.php?option=com_modules&view=modules&filter_search="+U.quote(module_title))
+              h=Doc(b);matches=[]
+              for n in h.root.desc():
+                  if n.tag=="a" and normalize(n.content())==normalize(module_title):
+                      href=U.urljoin(end,n.a.get("href",""));qs=U.parse_qs(U.urlsplit(href).query)
+                      if safe(href) and qs.get("option")==["com_modules"] and "id" in qs:matches.append(href)
+              assert len(set(matches))<=1,"Duplicate module titles"
+              if matches:end,b=get(op,matches[0])
+              else:end,b=get(op,base+"/administrator/index.php?option=com_modules&task=module.add&eid=205")
+              f=edit_form(b)
+              assert f is not None,"Custom HTML module edit form missing"
+              field_names={x.a.get("name") for x in f.desc() if x.a.get("name")}
+              for key in ("jform[title]","jform[content]","jform[position]","jform[published]","jform[showtitle]","jform[assignment]","jform[assigned][]"):
+                  assert key in field_names,"Required field missing: "+key
+              ids=module_menu_ids(f)
+              data=inputs(f)
+              mapping=dict(data)
+              assert mapping.get("jform[module]","mod_custom")=="mod_custom","Unexpected module type"
+              oldid=mapping.get("jform[id]","0")
+              if oldid not in ("","0"):
+                  assert mapping.get("jform[title]")==module_title,"Unexpected existing module"
+              fields={"jform[title]":module_title,"jform[content]":markup,"jform[position]":position,"jform[published]":"1","jform[showtitle]":"0","jform[assignment]":"1","task":"module.apply"}
+              for key,val in {"jform[access]":"1","jform[language]":"*","jform[params][prepare_content]":"0","jform[params][cache]":"0"}.items():
+                  if key in field_names:fields[key]=val
+              for k,v in fields.items():data=replace_field(data,k,v)
+              data=[(k,v) for k,v in data if k!="jform[assigned][]"]+[("jform[assigned][]",i) for i in ids]
+              assert any(re.fullmatch(r"[a-fA-F0-9]{32}",k) and v=="1" for k,v in data),"CSRF form token missing"
+              action=U.urljoin(end,f.a.get("action",""));assert safe(action) and U.urlsplit(action).path.startswith("/administrator/")
+              # POST only once, never retry a potentially committed save.
+              request=R.Request(action,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base,"Content-Type":"application/x-www-form-urlencoded"})
+              with op.open(request,timeout=60) as response:
+                  final=response.geturl();b=response.read(4000000)
+              new=edit_form(b)
+              assert new is not None,"Save response did not return module edit form"
+              saved=dict(inputs(new));newid=saved.get("jform[id]","0")
+              assert newid.isdigit() and int(newid)>0,"Module ID not confirmed"
+              assert saved.get("jform[title]")==module_title and saved.get("jform[position]")==position,"Module position or title not saved"
+              assert saved.get("jform[published]")=="1" and saved.get("jform[assignment]")=="1","Publishing or assignment not saved"
+              checked={x.a.get("value") for x in new.desc() if x.tag=="input" and x.a.get("name")=="jform[assigned][]" and "checked" in x.a}
+              assert checked==set(ids),"Saved menu assignment mismatch"
+              content=saved.get("jform[content]","")
+              assert marker in content and "phan-bon-phu-my.webp" in content and "phu-my-xanh-def.webp" in content,"Module content stripped or not saved"
+              log("Joomla custom HTML module","PASS_ID_"+newid)
+              log("Published module assignment","PASS_7")
+              # Leave the new module checked in.
+              try:
+                  cancel=replace_field(inputs(new),"task","module.cancel")
+                  target=U.urljoin(final,new.a.get("action",""));assert safe(target)
+                  with op.open(R.Request(target,data=U.urlencode(cancel).encode(),headers={"Referer":final,"Origin":base}),timeout=30) as res:res.read(10000)
+              except Exception:log("Module check-in","NOT_CONFIRMED")
+              return newid
+          css=r"""
+          .pse-product-banners { position:relative; box-sizing:border-box; width:100%; max-width:100%; clear:both; margin:14px 0 24px; }
+          .pse-product-banners .pse-banner-track { display:flex; overflow-x:auto; scroll-snap-type:x mandatory; width:100%; padding:0; margin:0; position:relative; }
+          .pse-product-banners .pse-banner-slide { flex:0 0 100%; width:100%; min-width:0; margin:0; scroll-snap-align:start; }
+          .pse-product-banners .pse-banner-slide img { display:block; width:100% !important; max-width:100%; height:auto !important; aspect-ratio:2 / 1; object-fit:contain; padding:0; border:0; margin:0; }
+          .pse-product-banners.pse-ready .pse-banner-track { overflow:hidden; }
+          .pse-product-banners .pse-banner-arrow { position:absolute; top:50%; transform:translateY(-50%); z-index:2; border:1px solid rgba(255,255,255,.7); background:rgba(0,0,0,.48); color:white; width:38px; height:38px; line-height:34px; text-align:center; font:normal 28px/34px Arial,sans-serif; border-radius:50%; padding:0; cursor:pointer; }
+          .pse-product-banners .pse-banner-prev { left:10px; }
+          .pse-product-banners .pse-banner-next { right:10px; }
+          .pse-product-banners .pse-banner-window { position:relative; }
+          .pse-product-banners .pse-banner-nav { display:flex; align-items:center; justify-content:center; gap:5px; margin-top:7px; min-height:30px; }
+          .pse-product-banners .pse-banner-dot { box-sizing:border-box; width:27px; height:27px; padding:0; border:0; background:transparent; cursor:pointer; display:inline-flex; align-items:center; justify-content:center; }
+          .pse-product-banners .pse-banner-dot:after { content:""; display:block; width:9px; height:9px; border-radius:50%; background:#b3b3b3; }
+          .pse-product-banners .pse-banner-dot[aria-current="true"]:after { background:#287000; width:11px; height:11px; }
+          .pse-product-banners .pse-banner-pause { margin-left:4px; padding:4px 7px; color:#285b20; background:#fff; border:1px solid #bbb; border-radius:3px; font:12px/18px Arial,sans-serif; cursor:pointer; }
+          .pse-product-banners button:focus { outline:2px solid #287000; outline-offset:2px; }
+          @media(max-width:480px) { .pse-product-banners { margin:10px 0 18px; } .pse-product-banners .pse-banner-arrow { width:30px; height:30px; font-size:22px; line-height:26px; } .pse-product-banners .pse-banner-prev { left:5px; } .pse-product-banners .pse-banner-next { right:5px; } }
+          """
+          js=r"""
+          (function () {
+            'use strict';
+            function start() {
+              var boxes=document.querySelectorAll('.pse-product-banners');
+              for(var z=0;z<boxes.length;z++)setup(boxes[z]);
+            }
+            function setup(box) {
+              if(box.getAttribute('data-pse-ready')==='1')return;
+              var track=box.querySelector('.pse-banner-track'), slides=box.querySelectorAll('.pse-banner-slide');
+              if(!track||slides.length<2)return;
+              var index=0, paused=false, hovering=false, focused=false, timer=null;
+              var reduce=window.matchMedia&&window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+              var viewport=document.createElement('div');viewport.className='pse-banner-window';
+              track.parentNode.insertBefore(viewport,track);viewport.appendChild(track);
+              function button(cls,label,text) {var b=document.createElement('button');b.type='button';b.className=cls;b.setAttribute('aria-label',label);b.textContent=text;return b;}
+              var prev=button('pse-banner-arrow pse-banner-prev','Banner trước','‹'), next=button('pse-banner-arrow pse-banner-next','Banner sau','›');
+              viewport.appendChild(prev);viewport.appendChild(next);
+              var nav=document.createElement('div');nav.className='pse-banner-nav';
+              var dots=[];
+              function go(n,animate) {
+                index=(n+slides.length)%slides.length;
+                if(animate&&!reduce&&track.scrollTo)track.scrollTo({left:index*track.clientWidth,behavior:'smooth'});
+                else track.scrollLeft=index*track.clientWidth;
+                for(var i=0;i<slides.length;i++){dots[i].setAttribute('aria-current',i===index?'true':'false');slides[i].setAttribute('aria-hidden',i===index?'false':'true');}
+              }
+              function stop(){if(timer!==null){window.clearInterval(timer);timer=null;}}
+              function sync(){stop();if(!paused&&!reduce&&!hovering&&!focused&&!document.hidden)timer=window.setInterval(function(){go(index+1,true);},7000);}
+              for(var i=0;i<slides.length;i++){
+                (function(j){var d=button('pse-banner-dot','Hiển thị banner '+(j+1),'');d.addEventListener('click',function(){go(j,true);sync();});dots.push(d);nav.appendChild(d);})(i);
+              }
+              var toggle=button('pse-banner-pause','Tạm dừng tự chuyển banner','Tạm dừng');
+              if(!reduce){nav.appendChild(toggle);toggle.addEventListener('click',function(){paused=!paused;toggle.textContent=paused?'Tiếp tục':'Tạm dừng';toggle.setAttribute('aria-label',paused?'Tiếp tục tự chuyển banner':'Tạm dừng tự chuyển banner');sync();});}
+              box.appendChild(nav);
+              prev.addEventListener('click',function(){go(index-1,true);sync();});
+              next.addEventListener('click',function(){go(index+1,true);sync();});
+              box.addEventListener('mouseenter',function(){hovering=true;sync();});
+              box.addEventListener('mouseleave',function(){hovering=false;sync();});
+              box.addEventListener('focusin',function(){focused=true;sync();});
+              box.addEventListener('focusout',function(){window.setTimeout(function(){focused=box.contains(document.activeElement);sync();},0);});
+              document.addEventListener('visibilitychange',sync);
+              window.addEventListener('resize',function(){go(index,false);});
+              box.className+=' pse-ready';box.setAttribute('data-pse-ready','1');go(0,false);sync();
+            }
+            if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',start);else start();
+          }());
+          """
+          def connect_ftp():
+              raw=os.environ["FTP_SERVER"].strip();s=U.urlsplit(raw if "://" in raw else "//"+raw)
+              assert s.hostname and (s.port or 21)!=990 and s.scheme in ("","ftp","ftps") and not s.username and not s.password
+              ctx=ssl.create_default_context();ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              for n in range(2):
+                  ftp=ftplib.FTP_TLS(context=ctx,timeout=30)
+                  try:ftp.connect(s.hostname,s.port or 21);ftp.auth();break
+                  except Exception:
+                      ftp.close()
+                      if n:raise
+                      time.sleep(2)
+              ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]);ftp.prot_p()
+              return ftp
+          ftp=connect_ftp()
+          def names():return {PurePosixPath(n.rstrip("/")).name for n in ftp.nlst()}
+          def read(path):
+              out=io.BytesIO()
+              def recv(c):
+                  if out.tell()+len(c)>3000000:raise ValueError("File too large")
+                  out.write(c)
+              ftp.retrbinary("RETR "+path,recv);return out.getvalue()
+          origin=ftp.pwd()
+          for candidate in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+              try:
+                  ftp.cwd(origin)
+                  if candidate!=".":ftp.cwd(candidate)
+                  if {"administrator","configuration.php"}<=names():break
+              except ftplib.error_perm:continue
+          else:raise RuntimeError("Cannot confirm Joomla root")
+          root=ftp.pwd()
+          def ensure_dir(path):
+              ftp.cwd(root)
+              for part in path.split("/"):
+                  if part not in names():ftp.mkd(part)
+                  ftp.cwd(part)
+              ftp.cwd(root)
+          def new_file(path,data):
+              ftp.cwd(root)
+              folder,file=path.rsplit("/",1)
+              ftp.cwd(folder)
+              if file in names():
+                  if read(file)==data:
+                      log("File already identical",path);ftp.cwd(root);return False
+                  raise RuntimeError("Refusing to overwrite different file: "+path)
+              temp=file+".pse-upload-"+os.environ["GITHUB_RUN_ID"]
+              if temp in names():raise RuntimeError("Unexpected temporary file")
+              try:
+                  ftp.storbinary("STOR "+temp,io.BytesIO(data))
+                  assert read(temp)==data
+                  ftp.rename(temp,file)
+                  assert read(file)==data
+              finally:
+                  if temp in names():ftp.delete(temp)
+              ftp.cwd(root)
+              log("FTPS file deployed",path)
+              return True
+          def find_template(public):
+              page=public.decode("utf-8","replace")
+              names_in_page=set(re.findall(r"/templates/([a-zA-Z0-9_-]+)/",page))
+              matches=[]
+              for t in names_in_page:
+                  if t not in ("esc","esc_normal","esc2"):continue
+                  source=read("templates/"+t+"/index.php").decode("utf-8","replace")
+                  if "wrapper1" in source and re.search(r"<main\b",source,re.I) and re.search(r'<jdoc:include\s+type=["\x27]component["\x27]',source,re.I):
+                      matches.append(t)
+              if len(matches)==1:return matches[0]
+              # The measured page contains wrapper1, main#content and esc_normal assets.
+              # Refuse ambiguous or unexpected active template rather than altering several.
+              if "esc_normal" in matches and "esc_normal" in names_in_page:
+                  return "esc_normal"
+              raise RuntimeError("Active article template could not be confirmed")
+          def make_override(core):
+              s=core.decode("utf-8")
+              candidates=[]
+              for m in re.finditer(r'<div\b[^>]*class\s*=\s*["\x27]page-header["\x27][^>]*>',s,re.I):
+                  depth=1
+                  for tag in re.finditer(r'</?div\b[^>]*>',s[m.end():],re.I):
+                      depth+=(-1 if tag.group(0).startswith("</") else 1)
+                      if depth==0:
+                          end=m.end()+tag.end()
+                          block=s[m.start():end]
+                          if re.search(r'<h2\b',block,re.I) and re.search(r'(item->title|show_title)',block):candidates.append(end)
+                          break
+              assert len(candidates)==1,"Article title wrapper not unique"
+              php_paths=",\n        ".join("'"+x+"'" for x in targets)
+              injection="""
+          <?php
+          /* PSE_PRODUCT_BANNER_OVERRIDE_V1: only these seven product menu URLs. */
+          $pseBannerPath = JUri::getInstance()->getPath();
+          $pseBannerPaths = array(
+                  """+php_paths+"""
+          );
+          if (in_array($pseBannerPath, $pseBannerPaths, true))
+          {
+              $pseBannerModules = JModuleHelper::getModules('pse-product-banner');
+              if (!empty($pseBannerModules))
+              {
+                  $pseBannerDoc = JFactory::getDocument();
+                  $pseBannerDoc->addStyleSheet(JUri::root(true) . '/images/pse-product-banners/banner.css?v=1');
+                  $pseBannerDoc->addScript(JUri::root(true) . '/images/pse-product-banners/banner.js?v=1');
+                  foreach ($pseBannerModules as $pseBannerModule)
+                  {
+                      echo JModuleHelper::renderModule($pseBannerModule, array('style' => 'none'));
+                  }
+              }
+          }
+          ?>
+          """
+              return (s[:candidates[0]]+"\n"+injection+s[candidates[0]:]).encode("utf-8")
+          def php_lint(data):
+              if not shutil.which("php"):raise RuntimeError("PHP CLI missing on runner; no template changes made")
+              with tempfile.NamedTemporaryFile(suffix=".php") as f:
+                  f.write(data);f.flush()
+                  result=subprocess.run(["php","-l",f.name],capture_output=True,timeout=10)
+                  assert result.returncode==0,"PHP lint failed"
+          try:
+              op_pub=R.build_opener(Redirect())
+              target=base+prefix+"phan-bon-sinh-hoc.html"
+              _,before=get(op_pub,target)
+              assert b"page-header" in before and b"item-page" in before
+              template=find_template(before)
+              log("Active template",template)
+              override_dir="templates/"+template+"/html/com_content/article"
+              override_path=override_dir+"/default.php"
+              core=read("components/com_content/views/article/tmpl/default.php")
+              override=make_override(core)
+              php_lint(override)
+              log("PHP override lint","PASS")
+              ensure_dir(override_dir)
+              ftp.cwd(override_dir)
+              if "default.php" in names() and read("default.php")!=override:
+                  raise RuntimeError("Existing article override differs; no modification")
+              ftp.cwd(root)
+              # Native CMS module is written before activating its dedicated template position.
+              op=admin_opener()
+              module_id=create_module(op)
+              new_file("images/pse-product-banners/banner.css",css.encode("utf-8"))
+              new_file("images/pse-product-banners/banner.js",js.encode("utf-8"))
+              fresh=new_file(override_path,override)
+              def verify(path,expected):
+                  try:
+                      end,b=get(op_pub,base+path+("&" if "?" in path else "?")+"pse_banner_qa="+os.environ["GITHUB_RUN_ID"])
+                      h=Doc(b);nodes=h.root.desc()
+                      banners=[n for n in nodes if n.cls(marker)]
+                      if not expected:return "PASS_ABSENT" if not banners else "FAIL_UNEXPECTED"
+                      if len(banners)!=1:return "FAIL_COUNT_"+str(len(banners))
+                      banner=banners[0]
+                      srcs=[n.a.get("src","") for n in banner.desc() if n.tag=="img"]
+                      if len(srcs)!=2 or not all(any(s.endswith(x) for s in srcs) for x in ("phan-bon-phu-my.webp","phu-my-xanh-def.webp")):return "FAIL_IMAGES"
+                      parent=banner.parent
+                      prev=[]
+                      if parent:
+                          i=parent.children.index(banner)
+                          prev=parent.children[:i]
+                      same_parent=bool(prev and prev[-1].cls("page-header"))
+                      if not same_parent:
+                          # A native Custom HTML module may add a custom wrapper.
+                          wrapper=parent
+                          if wrapper and wrapper.parent:
+                              siblings=wrapper.parent.children;idx=siblings.index(wrapper)
+                              same_parent=idx>0 and siblings[idx-1].cls("page-header")
+                      if not same_parent:return "FAIL_POSITION"
+                      if b"pse-product-banners/banner.css" not in b or b"pse-product-banners/banner.js" not in b:return "FAIL_ASSETS"
+                      return "PASS_2_IMAGES_UNDER_TITLE"
+                  except E.HTTPError as e:return "HTTP_"+str(e.code)
+                  except Exception as e:return "UNCONFIRMED_"+type(e).__name__
+              paths=[(p,True) for p in targets]+[("/",False),("/lien-he.html",False)]
+              with ThreadPoolExecutor(max_workers=4) as ex:
+                  results=list(ex.map(lambda x:(x[0],verify(*x)),paths))
+              for p,result in results:log("Frontend QA",p+" "+result)
+              bad=[r for p,r in results if r.startswith("FAIL") or r.startswith("HTTP_5")]
+              if bad:
+                  if fresh and read(override_path)==override:
+                      ftp.delete(override_path)
+                      log("Safety rollback","Removed new template override after explicit frontend failure")
+                  raise RuntimeError("Frontend verification failed")
+              confirmed=sum(r.startswith("PASS_2_IMAGES") for p,r in results)
+              log("Product pages confirmed",str(confirmed)+"/7")
+              if confirmed!=7:raise RuntimeError("Some product pages could not be verified")
+          finally:
+              try:ftp.close()
+              except Exception:pass
+          PY
