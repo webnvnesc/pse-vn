@@ -160,15 +160,61 @@ jobs:
               assert len(selected)==7
               return sorted(selected,key=int)
           markup='<div class="pse-product-banners" role="region" aria-label="Giới thiệu sản phẩm Phú Mỹ"><div class="pse-banner-track"><div class="pse-banner-slide"><img src="'+asset_path+'phan-bon-phu-my.webp" width="1181" height="591" alt="Bộ phân bón Phú Mỹ" /></div><div class="pse-banner-slide"><img src="'+asset_path+'phu-my-xanh-def.webp" width="1400" height="700" alt="Phú Mỹ Xanh - dung dịch làm sạch khí thải động cơ diesel (DEF)" /></div></div></div>'
-          def create_module(op):
-              # The module list is checked first to make this workflow repeatable.
-              end,b=get(op,base+"/administrator/index.php?option=com_modules&view=modules&filter_search="+U.quote(module_title))
+          def module_id_from_form(form,url):
+              values=[]
+              for node in form.desc():
+                  if node.tag=="input" and node.a.get("name") in ("jform[id]","id"):
+                      values.append(node.a.get("value",""))
+              for link in (url,U.urljoin(url,form.a.get("action",""))):
+                  values.extend(U.parse_qs(U.urlsplit(link).query).get("id",[]))
+              valid={v for v in values if v.isdigit() and int(v)>0}
+              if len(valid)>1:raise RuntimeError("Conflicting module IDs")
+              return next(iter(valid),"0")
+          def module_list(op):
+              url=base+"/administrator/index.php?"+U.urlencode({"option":"com_modules","view":"modules","filter[search]":module_title,"filter_search":module_title,"list[limit]":"0","filter[client_id]":"0"})
+              end,b=get(op,url)
               h=Doc(b);matches=[]
+              # The exact title and the edit URL must agree.
               for n in h.root.desc():
                   if n.tag=="a" and normalize(n.content())==normalize(module_title):
                       href=U.urljoin(end,n.a.get("href",""));qs=U.parse_qs(U.urlsplit(href).query)
                       if safe(href) and qs.get("option")==["com_modules"] and "id" in qs:matches.append(href)
-              assert len(set(matches))<=1,"Duplicate module titles"
+              result=list(dict.fromkeys(matches))
+              log("Exact existing module matches",len(result))
+              assert len(result)<=1,"Duplicate module titles"
+              return result
+          def form_messages(body):
+              h=Doc(body)
+              msgs=[]
+              for n in h.root.desc():
+                  if n.a.get("id")=="system-message-container" or (n.cls("alert") and (n.cls("alert-error") or n.cls("alert-success") or n.cls("alert-warning") or n.cls("alert-message"))):
+                      t=re.sub(r"\s+"," ",n.content()).strip()
+                      if t and t not in msgs:msgs.append(t[:400])
+              # Never print any user-entered form values, raw HTML or tokens.
+              for i,m in enumerate(msgs[:3]):
+                  for k in ("CMS_USER","CMS_PASSWORD","FTP_PASSWORD","FTP_USERNAME","FTP_SERVER"):
+                      v=os.environ.get(k)
+                      if v:m=m.replace(v,"[REDACTED]")
+                  m=re.sub(r"\b[a-fA-F0-9]{32,}\b","[REDACTED]",m)
+                  log("CMS message",m)
+          def verify_saved(f,url,ids):
+              saved=dict(inputs(f))
+              newid=module_id_from_form(f,url)
+              checked={x.a.get("value") for x in f.desc() if x.tag=="input" and x.a.get("name")=="jform[assigned][]" and "checked" in x.a}
+              content=saved.get("jform[content]","")
+              valid={
+                  "id":newid!="0",
+                  "title":saved.get("jform[title]")==module_title,
+                  "position":saved.get("jform[position]")==position,
+                  "published":saved.get("jform[published]")=="1",
+                  "assignment":saved.get("jform[assignment]")=="1",
+                  "menu_ids":checked==set(ids),
+                  "content":marker in content and "phan-bon-phu-my.webp" in content and "phu-my-xanh-def.webp" in content
+              }
+              log("Module form verification",json.dumps(valid))
+              return newid,all(valid.values())
+          def create_module(op):
+              matches=module_list(op)
               if matches:end,b=get(op,matches[0])
               else:end,b=get(op,base+"/administrator/index.php?option=com_modules&task=module.add&eid=205")
               f=edit_form(b)
@@ -177,36 +223,40 @@ jobs:
               for key in ("jform[title]","jform[content]","jform[position]","jform[published]","jform[showtitle]","jform[assignment]","jform[assigned][]"):
                   assert key in field_names,"Required field missing: "+key
               ids=module_menu_ids(f)
-              data=inputs(f)
-              mapping=dict(data)
-              assert mapping.get("jform[module]","mod_custom")=="mod_custom","Unexpected module type"
-              oldid=mapping.get("jform[id]","0")
-              if oldid not in ("","0"):
-                  assert mapping.get("jform[title]")==module_title,"Unexpected existing module"
-              fields={"jform[title]":module_title,"jform[content]":markup,"jform[position]":position,"jform[published]":"1","jform[showtitle]":"0","jform[assignment]":"1","task":"module.apply"}
-              for key,val in {"jform[access]":"1","jform[language]":"*","jform[params][prepare_content]":"0","jform[params][cache]":"0"}.items():
-                  if key in field_names:fields[key]=val
-              for k,v in fields.items():data=replace_field(data,k,v)
-              data=[(k,v) for k,v in data if k!="jform[assigned][]"]+[("jform[assigned][]",i) for i in ids]
-              assert any(re.fullmatch(r"[a-fA-F0-9]{32}",k) and v=="1" for k,v in data),"CSRF form token missing"
-              action=U.urljoin(end,f.a.get("action",""));assert safe(action) and U.urlsplit(action).path.startswith("/administrator/")
-              # POST only once, never retry a potentially committed save.
-              request=R.Request(action,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base,"Content-Type":"application/x-www-form-urlencoded"})
-              with op.open(request,timeout=60) as response:
-                  final=response.geturl();b=response.read(4000000)
-              new=edit_form(b)
-              assert new is not None,"Save response did not return module edit form"
-              saved=dict(inputs(new));newid=saved.get("jform[id]","0")
-              assert newid.isdigit() and int(newid)>0,"Module ID not confirmed"
-              assert saved.get("jform[title]")==module_title and saved.get("jform[position]")==position,"Module position or title not saved"
-              assert saved.get("jform[published]")=="1" and saved.get("jform[assignment]")=="1","Publishing or assignment not saved"
-              checked={x.a.get("value") for x in new.desc() if x.tag=="input" and x.a.get("name")=="jform[assigned][]" and "checked" in x.a}
-              assert checked==set(ids),"Saved menu assignment mismatch"
-              content=saved.get("jform[content]","")
-              assert marker in content and "phan-bon-phu-my.webp" in content and "phu-my-xanh-def.webp" in content,"Module content stripped or not saved"
+              oldid,already=verify_saved(f,end,ids)
+              if already:
+                  newid=oldid;new=f;final=end
+                  log("Module existing and correct","PASS_NO_DUPLICATE")
+              else:
+                  data=inputs(f)
+                  mapping=dict(data)
+                  assert mapping.get("jform[module]","mod_custom")=="mod_custom","Unexpected module type"
+                  if oldid!="0":assert mapping.get("jform[title]")==module_title,"Unexpected existing module"
+                  fields={"jform[title]":module_title,"jform[content]":markup,"jform[position]":position,"jform[published]":"1","jform[showtitle]":"0","jform[assignment]":"1","task":"module.apply"}
+                  if "jform[id]" in field_names:fields["jform[id]"]=oldid
+                  for key,val in {"jform[access]":"1","jform[language]":"*","jform[params][prepare_content]":"0","jform[params][cache]":"0"}.items():
+                      if key in field_names:fields[key]=val
+                  for k,v in fields.items():data=replace_field(data,k,v)
+                  data=[(k,v) for k,v in data if k!="jform[assigned][]"]+[("jform[assigned][]",i) for i in ids]
+                  assert any(re.fullmatch(r"[a-fA-F0-9]{32}",k) and v=="1" for k,v in data),"CSRF form token missing"
+                  action=U.urljoin(end,f.a.get("action",""));assert safe(action) and U.urlsplit(action).path.startswith("/administrator/")
+                  request=R.Request(action,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base,"Content-Type":"application/x-www-form-urlencoded"})
+                  with op.open(request,timeout=60) as response:
+                      final=response.geturl();b=response.read(4000000)
+                  form_messages(b)
+                  new=edit_form(b)
+                  if new is not None:newid,verified=verify_saved(new,final,ids)
+                  else:newid,verified="0",False
+                  if not verified:
+                      # A successful save may return a list or omit the disabled ID control.
+                      matches=module_list(op)
+                      assert matches,"Module save not confirmed in the CMS list"
+                      final,b=get(op,matches[0]);new=edit_form(b)
+                      assert new is not None,"Saved module edit form not found"
+                      newid,verified=verify_saved(new,final,ids)
+                  assert verified,"Module settings not confirmed"
               log("Joomla custom HTML module","PASS_ID_"+newid)
               log("Published module assignment","PASS_7")
-              # Leave the new module checked in.
               try:
                   cancel=replace_field(inputs(new),"task","module.cancel")
                   target=U.urljoin(final,new.a.get("action",""));assert safe(target)
