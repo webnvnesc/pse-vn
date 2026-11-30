@@ -1,0 +1,207 @@
+name: Stage product banner assets and inspect layout
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/stage-product-banners.yml'
+permissions:
+  contents: read
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Upload verified assets and inspect Joomla layout
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib, ssl, os, urllib.parse as u, urllib.request as req, urllib.error, hashlib, io, re, json, time, http.cookiejar, xml.etree.ElementTree as ET
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          root_url="https://pse.vn"
+          def say(k,v): print(k+": "+str(v),flush=True)
+          def fetch(url,timeout=35,opener=None):
+              for n in range(2):
+                  try:
+                      r=(opener or req).open(url,timeout=timeout) if opener else req.urlopen(url,timeout=timeout)
+                      with r: return r.geturl(),r.read(3000000)
+                  except Exception:
+                      if n: raise
+                      time.sleep(1)
+          class Node:
+              def __init__(self,tag,attrs,parent=None):
+                  self.tag,self.a,self.parent,self.children,self.text=tag,dict(attrs),parent,[],""
+              def content(self):
+                  return self.text+" ".join(c.content() for c in self.children)
+              def desc(self):
+                  return [self]+[y for x in self.children for y in x.desc()]
+              def selector(self):
+                  a=self.a
+                  return self.tag+("#"+a["id"] if a.get("id") else "")+("."+".".join(a["class"].split()) if a.get("class") else "")
+          class HTML(HTMLParser):
+              def __init__(self,body):
+                  super().__init__(); self.root=Node("document",[]); self.stack=[self.root];self.feed(body.decode("utf-8","replace"))
+              def handle_starttag(self,t,a):
+                  x=Node(t,a,self.stack[-1]); self.stack[-1].children.append(x)
+                  if t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"): self.stack.append(x)
+              def handle_startendtag(self,t,a):
+                  self.stack[-1].children.append(Node(t,a,self.stack[-1]))
+              def handle_endtag(self,t):
+                  for n in range(len(self.stack)-1,0,-1):
+                      if self.stack[n].tag==t: self.stack=self.stack[:n];break
+              def handle_data(self,d):
+                  self.stack[-1].text+=d
+          prefix="/hoat-dong-kinh-doanh/san-pham/"
+          known=[prefix+"phan-bon-sinh-hoc.html"]
+          def inspect_public():
+              try:
+                  _,body=fetch(root_url+"/")
+                  h=HTML(body)
+                  links={}
+                  for n in h.root.desc():
+                      href=u.urlsplit(u.urljoin(root_url,n.a.get("href","")))
+                      if href.hostname=="pse.vn" and href.path.startswith(prefix) and href.path.endswith(".html"):
+                          links[href.path]=n.content().strip()[:120]
+                  say("Product menu links",json.dumps(links,ensure_ascii=False))
+                  urls=list(dict.fromkeys(known+list(links)))
+                  def one(path):
+                      try:
+                          end,b=fetch(root_url+path)
+                          html=HTML(b); nodes=html.root.desc()
+                          title=next((n.content().strip()[:150] for n in nodes if n.tag=="title"),"")
+                          headings=[]
+                          for n in nodes:
+                              if n.tag in ("h1","h2","h3","h4"):
+                                  a=n; chain=[]
+                                  for i in range(5):
+                                      if a is None:break
+                                      chain.append(a.selector());a=a.parent
+                                  headings.append([n.content().strip()[:100]," > ".join(reversed(chain))])
+                          templates=sorted(set(re.findall(r"/templates/([A-Za-z0-9_-]+)/",b.decode("utf-8","replace"))))
+                          say("Page",json.dumps({"path":path,"title":title,"headings":headings[:14],"templates":templates},ensure_ascii=False))
+                      except Exception as e: say("Page "+path,"FAILED_"+type(e).__name__)
+                  with ThreadPoolExecutor(max_workers=4) as ex:list(ex.map(one,urls))
+              except Exception as e: say("Public inspection","FAILED_"+type(e).__name__)
+          def ftp_work():
+              raw=os.environ["FTP_SERVER"].strip(); server=u.urlsplit(raw if "://" in raw else "//"+raw)
+              host,port=server.hostname,server.port or 21
+              assert host and port!=990 and server.scheme in ("","ftp","ftps") and not server.username and not server.password
+              ctx=ssl.create_default_context();ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              for attempt in range(2):
+                  ftp=ftplib.FTP_TLS(context=ctx,timeout=30)
+                  try:
+                      ftp.connect(host,port);ftp.auth();break
+                  except Exception:
+                      ftp.close()
+                      if attempt:raise
+                      time.sleep(2)
+              try:
+                  ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]);ftp.prot_p()
+                  def names():return {PurePosixPath(n.rstrip("/")).name for n in ftp.nlst()}
+                  def read(path):
+                      o=io.BytesIO()
+                      def receive(chunk):
+                          if o.tell()+len(chunk)>2000000:raise ValueError("Too large")
+                          o.write(chunk)
+                      ftp.retrbinary("RETR "+path,receive);return o.getvalue()
+                  origin=ftp.pwd()
+                  for candidate in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+                      try:
+                          ftp.cwd(origin)
+                          if candidate!=".":ftp.cwd(candidate)
+                          if {"administrator","configuration.php"}<=names():break
+                      except ftplib.error_perm:continue
+                  else:raise RuntimeError("No Joomla root")
+                  base=ftp.pwd();say("FTPS Joomla root","PASS")
+                  manifest=ET.fromstring(read("administrator/manifests/files/joomla.xml"))
+                  say("Joomla version",manifest.findtext("version"))
+                  assets={
+                    "phan-bon-phu-my.webp":"4e693a176884c04f9f5fcd6f46ea0069f61e35c94d84d6ea2363ed1538541a41",
+                    "phu-my-xanh-def.webp":"f6c24917d6dd193fb388df6ec5b5f52c4d185625bdb8ec6b4a4d438b698f95f8"
+                  }
+                  ftp.cwd("images")
+                  if "pse-product-banners" not in names():ftp.mkd("pse-product-banners")
+                  ftp.cwd("pse-product-banners")
+                  for file,sha in assets.items():
+                      url="https://raw.githubusercontent.com/webnvnesc/pse-vn/"+os.environ["GITHUB_SHA"]+"/deploy-assets/"+file
+                      _,data=fetch(url)
+                      assert hashlib.sha256(data).hexdigest()==sha and data[:4]==b"RIFF" and data[8:12]==b"WEBP"
+                      if file in names():
+                          assert hashlib.sha256(read(file)).hexdigest()==sha,"Existing banner differs"
+                      else:
+                          ftp.storbinary("STOR "+file,io.BytesIO(data))
+                          assert hashlib.sha256(read(file)).hexdigest()==sha
+                      say("Upload "+file,"PASS_"+str(len(data))+"_bytes")
+                  ftp.cwd(base);ftp.cwd("templates")
+                  templates=sorted(x for x in names() if re.fullmatch(r"[A-Za-z0-9_-]+",x))
+                  say("Templates",json.dumps(templates))
+                  for name in templates:
+                      ftp.cwd(base)
+                      try:
+                          xml=ET.fromstring(read("templates/"+name+"/templateDetails.xml"))
+                          positions=[x.text for x in xml.findall(".//positions/position")]
+                          index=read("templates/"+name+"/index.php").decode("utf-8","replace")
+                          includes=re.findall(r"<jdoc:include\b[^>]*>",index,re.I)
+                          ftp.cwd("templates/"+name)
+                          children=names()
+                          overrides=[]
+                          if "html" in children:
+                              try:
+                                  ftp.cwd("html/com_content/article");overrides=sorted(x for x in names() if x.endswith(".php"))
+                              except ftplib.error_perm:pass
+                          say("Template layout",json.dumps({"name":name,"positions":positions,"includes":includes,"article_overrides":overrides},ensure_ascii=False))
+                      except Exception as e:say("Template "+name,"FAILED_"+type(e).__name__)
+                  ftp.cwd(base)
+                  for file in assets:
+                      try:
+                          _,data=fetch(root_url+"/images/pse-product-banners/"+file)
+                          say("Public "+file,"PASS" if hashlib.sha256(data).hexdigest()==assets[file] else "HASH_MISMATCH")
+                      except Exception as e:say("Public "+file,"FAILED_"+type(e).__name__)
+              finally:
+                  try:ftp.close()
+                  except Exception:pass
+          def inspect_admin():
+              def same(url):p=u.urlsplit(url);return p.scheme=="https" and p.hostname=="pse.vn" and p.port in (None,443)
+              class Redirect(req.HTTPRedirectHandler):
+                  def redirect_request(self,r,fp,code,msg,h,new):
+                      if not same(new):raise ValueError("Untrusted redirect")
+                      return super().redirect_request(r,fp,code,msg,h,new)
+              opener=req.build_opener(Redirect(),req.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              opener.addheaders=[("User-Agent","Mozilla/5.0 (compatible; PSE owner banner setup)")]
+              try:
+                  end,body=fetch(root_url+"/administrator/",opener=opener)
+                  html=HTML(body)
+                  forms=[x for x in html.root.desc() if x.tag=="form"]
+                  f=next(x for x in forms if any(y.tag=="input" and y.a.get("type")=="password" for y in x.desc()))
+                  fields=[y.a for y in f.desc() if y.tag=="input" and y.a.get("name")]
+                  user=next(x for x in fields if x["name"] in ("username","user","log","email"))
+                  passwd=next(x for x in fields if x.get("type")=="password")
+                  target=u.urljoin(end,f.a.get("action",""));assert same(target)
+                  form={x["name"]:x.get("value","") for x in fields if x.get("type")=="hidden"}
+                  form[user["name"]]=os.environ["CMS_USER"];form[passwd["name"]]=os.environ["CMS_PASSWORD"]
+                  q=req.Request(target,data=u.urlencode(form).encode(),headers={"Referer":end,"Origin":root_url})
+                  with opener.open(q,timeout=50) as response: body=response.read(3000000)
+                  if not re.search(rb"task(?:=|%3[dD])(?:user\.)?logout",body,re.I):
+                      say("Administrator login","NOT_CONFIRMED");return
+                  say("Administrator login","PASS")
+                  end,body=fetch(root_url+"/administrator/index.php?option=com_modules&view=select",opener=opener)
+                  h=HTML(body)
+                  choices=[]
+                  for n in h.root.desc():
+                      if n.tag=="a":
+                          link=u.urlsplit(u.urljoin(end,n.a.get("href","")))
+                          q=u.parse_qs(link.query)
+                          if q.get("option")==["com_modules"] and ("eid" in q or "extension_id" in q):
+                              choices.append({"label":n.content().strip()[:100],"task":q.get("task"),"eid":q.get("eid",q.get("extension_id"))})
+                  say("Module type choices",json.dumps(choices,ensure_ascii=False))
+              except Exception as e:say("Administrator inspection","FAILED_"+type(e).__name__)
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              a=pool.submit(inspect_public);b=pool.submit(ftp_work);c=pool.submit(inspect_admin)
+              b.result();a.result();c.result()
+          PY
