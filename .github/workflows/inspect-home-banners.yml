@@ -1,0 +1,177 @@
+name: Inspect existing homepage banner module
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/inspect-home-banners.yml'
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read public slider, Joomla module settings and banner directory
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib,ssl,os,io,re,time,json,unicodedata,struct
+          import urllib.parse as U,urllib.request as R,http.cookiejar
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          base="https://pse.vn"
+          def log(k,v):print(k+": "+json.dumps(v,ensure_ascii=False),flush=True)
+          def safe(url):
+              p=U.urlsplit(url)
+              return p.scheme=="https" and p.hostname=="pse.vn" and p.port in (None,443) and not p.username and not p.password
+          class Redirect(R.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,h,new):
+                  if not safe(new):raise ValueError("Untrusted redirect")
+                  return super().redirect_request(req,fp,code,msg,h,new)
+          def get(op,url,timeout=30):
+              assert safe(url)
+              for n in range(2):
+                  try:
+                      with op.open(R.Request(url,headers={"Cache-Control":"no-cache"}),timeout=timeout) as res:return res.geturl(),res.read(4000000)
+                  except Exception:
+                      if n:raise
+                      time.sleep(1)
+          class Node:
+              def __init__(self,t,a,p=None):self.tag=t;self.a=dict(a);self.parent=p;self.children=[];self.text=""
+              def content(self):return self.text+" ".join(x.content() for x in self.children)
+              def desc(self):return [self]+[z for c in self.children for z in c.desc()]
+              def ancestor(self,t):
+                  a=self.parent
+                  while a:
+                      if a.tag==t:return a
+                      a=a.parent
+              def sel(self):return self.tag+("#"+self.a["id"] if self.a.get("id") else "")+("."+".".join(self.a["class"].split()) if self.a.get("class") else "")
+          class Doc(HTMLParser):
+              def __init__(self,b):
+                  super().__init__();self.root=Node("document",[]);self.stack=[self.root];self.feed(b.decode("utf-8","replace"))
+              def handle_starttag(self,t,a):
+                  x=Node(t,a,self.stack[-1]);self.stack[-1].children.append(x)
+                  if t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"):self.stack.append(x)
+              def handle_startendtag(self,t,a):self.stack[-1].children.append(Node(t,a,self.stack[-1]))
+              def handle_endtag(self,t):
+                  for i in range(len(self.stack)-1,0,-1):
+                      if self.stack[i].tag==t:self.stack=self.stack[:i];break
+              def handle_data(self,t):self.stack[-1].text+=t
+          def field_values(form):
+              out={}
+              for n in form.desc():
+                  name=n.a.get("name")
+                  if not name:continue
+                  if n.tag=="input":
+                      typ=n.a.get("type","text")
+                      if typ in ("radio","checkbox") and "checked" not in n.a:continue
+                      out[name]=n.a.get("value","")
+                  elif n.tag=="select":
+                      opts=[x for x in n.desc() if x.tag=="option"]
+                      x=next((x for x in opts if "selected" in x.a),opts[0] if opts else None)
+                      if x:out[name]=x.a.get("value",x.content().strip())
+                  elif n.tag=="textarea":out[name]=n.content().strip()
+              return out
+          def public():
+              op=R.build_opener(Redirect())
+              url,b=get(op,base+"/")
+              h=Doc(b);nodes=h.root.desc()
+              slides=[]
+              for n in nodes:
+                  if n.tag=="img" and "/images/banners/" in U.urljoin(url,n.a.get("src","")):
+                      path=U.urlsplit(U.urljoin(url,n.a["src"])).path
+                      chain=[];p=n
+                      for i in range(7):
+                          if not p:break
+                          chain.append({"selector":p.sel(),"style":p.a.get("style","")[:180]});p=p.parent
+                      slides.append({"path":path,"width":n.a.get("width"),"height":n.a.get("height"),"ancestors":chain})
+              log("Homepage existing slides",slides)
+              log("Slider scripts",[U.urlsplit(U.urljoin(url,n.a.get("src",""))).path for n in nodes if n.tag=="script" and any(x in n.a.get("src","").lower() for x in ("slide","ari","nivo","banner","djimage","swiper","cycle","jssor"))])
+              # Read only slider initialization snippets, not arbitrary inline page content.
+              for n in nodes:
+                  if n.tag=="script" and not n.a.get("src") and re.search(r"nivoSlider|ariImageSlider|djImageSlider|jssor|\.cycle\(|\.slides\(|\.slick\(|bxSlider",n.text,re.I):
+                      log("Slider initialization",n.text.strip()[:1600])
+          def cms():
+              op=R.build_opener(Redirect(),R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              op.addheaders=[("User-Agent","Mozilla/5.0 (compatible; PSE owner banner management)")]
+              end,b=get(op,base+"/administrator/")
+              f=next(x for x in Doc(b).root.desc() if x.tag=="form" and any(y.tag=="input" and y.a.get("type")=="password" for y in x.desc()))
+              values=field_values(f); fields=[y for y in f.desc() if y.tag=="input" and y.a.get("name")]
+              usr=next(y for y in fields if y.a["name"] in ("username","user","log","email"))
+              pwd=next(y for y in fields if y.a.get("type")=="password")
+              target=U.urljoin(end,f.a.get("action",""));assert safe(target)
+              values[usr.a["name"]]=os.environ["CMS_USER"];values[pwd.a["name"]]=os.environ["CMS_PASSWORD"]
+              with op.open(R.Request(target,data=U.urlencode(values).encode(),headers={"Referer":end,"Origin":base}),timeout=50) as res:b=res.read(4000000)
+              assert re.search(rb"task(?:=|%3[dD])(?:user\.)?logout",b,re.I),"Login dashboard not confirmed"
+              log("CMS login","PASS")
+              url=base+"/administrator/index.php?"+U.urlencode({"option":"com_modules","view":"modules","list[limit]":"0","filter[client_id]":"0","filter[search]":"","filter[position]":"","filter[state]":""})
+              end,b=get(op,url);h=Doc(b)
+              matches={}
+              for n in h.root.desc():
+                  if n.tag!="a":continue
+                  href=U.urljoin(end,n.a.get("href",""));q=U.parse_qs(U.urlsplit(href).query)
+                  if q.get("option")!=["com_modules"] or "id" not in q or not safe(href):continue
+                  row=n.ancestor("tr")
+                  if not row:continue
+                  cells=[re.sub(r"\s+"," ",x.content()).strip()[:200] for x in row.children if x.tag=="td"]
+                  title=n.content().strip()
+                  if re.search(r"banner|slider|slideshow|slide|ari image|dj-image",title+" "+" ".join(cells),re.I) or q.get("id")==["202"]:
+                      matches[q["id"][0]]=(href,title,cells)
+              log("Candidate module rows",[{ "id":k,"title":v[1],"cells":v[2]} for k,v in matches.items()])
+              # Restrict detailed reads to candidate home banner modules and our exact product module.
+              for k,(href,title,cells) in matches.items():
+                  if not (k=="202" or re.search(r"banner|ari image slider|dj-imageslider",title+" "+" ".join(cells),re.I)):continue
+                  try:
+                      end,b=get(op,href)
+                      f=next((x for x in Doc(b).root.desc() if x.tag=="form" and any(y.a.get("name")=="jform[title]" for y in x.desc())),None)
+                      if not f:continue
+                      v=field_values(f)
+                      fields={}
+                      for name,value in v.items():
+                          if name in ("jform[id]","jform[title]","jform[module]","jform[position]","jform[published]","jform[assignment]","jform[showtitle]","jform[access]"):
+                              fields[name]=value
+                          elif name.startswith("jform[params]") and re.search(r"dir|folder|path|image|width|height|sort|order|resize|source|mode|category|navigation|effect|duration|pause|speed",name,re.I) and not re.search(r"password|token|secret|key|email|login",name,re.I):
+                              fields[name]=str(value)[:300]
+                      selected=[x.a.get("value") for x in f.desc() if x.tag=="input" and x.a.get("name")=="jform[assigned][]" and "checked" in x.a]
+                      log("Module detail",{"id":k,"fields":fields,"selected_ids":selected})
+                      # Check in the form through its normal cancel handler.
+                      action=U.urljoin(end,f.a.get("action",""));assert safe(action)
+                      v["task"]="module.cancel"
+                      with op.open(R.Request(action,data=U.urlencode(v).encode(),headers={"Referer":end,"Origin":base}),timeout=30) as res:res.read(1000)
+                  except Exception as e:log("Module "+k+" inspect",type(e).__name__)
+          def ftp_work():
+              raw=os.environ["FTP_SERVER"].strip();s=U.urlsplit(raw if "://" in raw else "//"+raw)
+              assert s.hostname and (s.port or 21)!=990 and not s.username and not s.password and s.scheme in ("","ftp","ftps")
+              ctx=ssl.create_default_context();ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              for n in range(2):
+                  ftp=ftplib.FTP_TLS(context=ctx,timeout=25)
+                  try:ftp.connect(s.hostname,s.port or 21);ftp.auth();break
+                  except Exception:
+                      ftp.close()
+                      if n:raise
+                      time.sleep(2)
+              try:
+                  ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]);ftp.prot_p()
+                  def names():return {PurePosixPath(x.rstrip("/")).name for x in ftp.nlst()}
+                  origin=ftp.pwd()
+                  for path in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+                      try:
+                          ftp.cwd(origin)
+                          if path!=".":ftp.cwd(path)
+                          if {"administrator","configuration.php"}<=names():break
+                      except ftplib.error_perm:continue
+                  else:raise RuntimeError("No Joomla root")
+                  root=ftp.pwd();ftp.cwd("images/banners")
+                  log("Banner folder files",sorted(x for x in names() if re.search(r"\.(jpg|jpeg|png|gif|webp)$",x,re.I)))
+                  ftp.cwd(root);ftp.cwd("modules")
+                  log("Installed slider modules",sorted(x for x in names() if re.search(r"slide|banner|ariimage",x,re.I)))
+              finally:ftp.close()
+          with ThreadPoolExecutor(max_workers=3) as pool:
+              fs=[pool.submit(fn) for fn in (public,cms,ftp_work)]
+              for f in fs:f.result()
+          PY
