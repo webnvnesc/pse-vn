@@ -145,8 +145,9 @@ jobs:
                       lab=title(x).lstrip("-–— \u00a0")
                       return lab==k or (lab.startswith(k+" (") and re.search(r"\(\s*:\s*"+re.escape(slug)+r"\s*\)",lab) is not None)
                   match=[x for x in checkboxes if label_matches(x)]
-                  under=[x for x in match if any(y=="sản phẩm" or y.startswith("sản phẩm (") or y.endswith(" sản phẩm") for y in parents(x))]
-                  if len(under)==1:match=under
+                  expected_ids={"nhom-phan-don-va-phan-phuc-hop-phu-my":"721","nhom-phan-hon-hop-npk-phu-my":"722","huu-co-phu-my":"723","phan-bon-sinh-hoc":"724","nhom-san-pham-ure-nguyen-lieu-cho-san-xuat-cong-nghiep":"725","dam-phu-my":"225","huong-dan-su-dung-phan-bon":"368"}
+                  match=[x for x in match if x.a.get("value")==expected_ids[slug]]
+                  # ID 368 is the product menu child, not ID 208 in agricultural knowledge.
                   if not match:
                       candidates=[title(x) for x in checkboxes if k in title(x)]
                       log("Unmatched menu",json.dumps({"title":name,"candidate_labels":candidates[:10]},ensure_ascii=False))
