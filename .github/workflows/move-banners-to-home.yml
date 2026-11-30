@@ -1,0 +1,423 @@
+name: Move two product banners into existing homepage slider
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/move-banners-to-home.yml'
+permissions: {}
+concurrency:
+  group: pse-product-banner-publish
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Install image tooling
+        run: python -m pip install --disable-pip-version-check -q Pillow
+      - name: Add two images to native homepage slider and remove product slider
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import ftplib,ssl,os,io,re,time,hashlib,json,unicodedata
+          import urllib.parse as U,urllib.request as R,urllib.error as E,http.cookiejar
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+          from concurrent.futures import ThreadPoolExecutor
+          from PIL import Image,ImageOps,ImageFilter
+          base="https://pse.vn"
+          prefix="/hoat-dong-kinh-doanh/san-pham/"
+          slugs=["nhom-phan-don-va-phan-phuc-hop-phu-my","nhom-phan-hon-hop-npk-phu-my","huu-co-phu-my","phan-bon-sinh-hoc","nhom-san-pham-ure-nguyen-lieu-cho-san-xuat-cong-nghiep","dam-phu-my","huong-dan-su-dung-phan-bon"]
+          targets=[prefix+x+".html" for x in slugs]
+          old_names={"1-Abcddl.jpg","1-Ai.png","2-slide-021.jpg","2-slide-022.jpg","4-slide-002.JPG","5-slide-001.jpg","6-slide-001.jpg","silde-021.jpg","slide-001.jpg","slide-003.jpg","slide-0041.JPG"}
+          images=[
+            ("phan-bon-phu-my.webp","0-01-bo-phan-bon-phu-my.jpg","4e693a176884c04f9f5fcd6f46ea0069f61e35c94d84d6ea2363ed1538541a41"),
+            ("phu-my-xanh-def.webp","0-02-phu-my-xanh-def.jpg","f6c24917d6dd193fb388df6ec5b5f52c4d185625bdb8ec6b4a4d438b698f95f8")
+          ]
+          new_names={x[1] for x in images}
+          marker="pse-product-banners"
+          def log(k,v):print(k+": "+str(v),flush=True)
+          def safe(url):
+              p=U.urlsplit(url)
+              return p.scheme=="https" and p.hostname=="pse.vn" and p.port in (None,443) and not p.username and not p.password
+          class Redirect(R.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,h,new):
+                  if not safe(new):raise ValueError("Untrusted redirect")
+                  return super().redirect_request(req,fp,code,msg,h,new)
+          def get(op,url,timeout=35):
+              assert safe(url)
+              for n in range(2):
+                  try:
+                      with op.open(R.Request(url,headers={"Cache-Control":"no-cache"}),timeout=timeout) as res:return res.geturl(),res.read(4000000)
+                  except Exception:
+                      if n:raise
+                      time.sleep(1)
+          class Node:
+              def __init__(self,t,a,p=None):
+                  self.tag=t;self.a=dict(a);self.parent=p;self.children=[];self.text=""
+              def content(self):return self.text+" ".join(x.content() for x in self.children)
+              def desc(self):return [self]+[z for c in self.children for z in c.desc()]
+              def ancestor(self,t):
+                  a=self.parent
+                  while a:
+                      if a.tag==t:return a
+                      a=a.parent
+              def cls(self,c):return c in self.a.get("class","").split()
+          class Doc(HTMLParser):
+              def __init__(self,data):
+                  super().__init__();self.root=Node("document",[]);self.stack=[self.root];self.feed(data.decode("utf-8","replace") if isinstance(data,bytes) else data)
+              def handle_starttag(self,t,a):
+                  x=Node(t,a,self.stack[-1]);self.stack[-1].children.append(x)
+                  if t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"):self.stack.append(x)
+              def handle_startendtag(self,t,a):self.stack[-1].children.append(Node(t,a,self.stack[-1]))
+              def handle_endtag(self,t):
+                  for i in range(len(self.stack)-1,0,-1):
+                      if self.stack[i].tag==t:self.stack=self.stack[:i];break
+              def handle_data(self,t):self.stack[-1].text+=t
+          def normalize(s):
+              return re.sub(r"\s+"," ",unicodedata.normalize("NFC",s)).strip().casefold()
+          def inputs(form):
+              data=[]
+              for x in form.desc():
+                  n=x.a.get("name");t=x.a.get("type","text").lower()
+                  if not n or "disabled" in x.a:continue
+                  if x.tag=="input":
+                      if t in ("button","submit","reset","file","image"):continue
+                      if t in ("checkbox","radio") and "checked" not in x.a:continue
+                      data.append((n,x.a.get("value","on" if t=="checkbox" else "")))
+                  elif x.tag=="textarea":data.append((n,x.content().strip()))
+                  elif x.tag=="select":
+                      opts=[y for y in x.desc() if y.tag=="option" and "disabled" not in y.a]
+                      selected=[y for y in opts if "selected" in y.a]
+                      if not selected and opts and "multiple" not in x.a:selected=opts[:1]
+                      for y in selected:data.append((n,y.a.get("value",y.content().strip())))
+              return data
+          def replace_field(data,name,value):
+              return [(k,v) for k,v in data if k!=name]+[(name,value)]
+          def admin_opener():
+              op=R.build_opener(Redirect(),R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              op.addheaders=[("User-Agent","Mozilla/5.0 (compatible; PSE owner module management)")]
+              end,b=get(op,base+"/administrator/")
+              f=next(x for x in Doc(b).root.desc() if x.tag=="form" and any(y.tag=="input" and y.a.get("type")=="password" for y in x.desc()))
+              fields=[y for y in f.desc() if y.tag=="input" and y.a.get("name")]
+              usr=next(y for y in fields if y.a["name"] in ("username","user","log","email"))
+              pwd=next(y for y in fields if y.a.get("type")=="password")
+              target=U.urljoin(end,f.a.get("action",""));assert safe(target)
+              data=replace_field(inputs(f),usr.a["name"],os.environ["CMS_USER"])
+              data=replace_field(data,pwd.a["name"],os.environ["CMS_PASSWORD"])
+              request=R.Request(target,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base})
+              with op.open(request,timeout=50) as res:b=res.read(4000000)
+              assert re.search(rb"task(?:=|%3[dD])(?:user\.)?logout",b,re.I),"Login dashboard not confirmed"
+              log("CMS login","PASS")
+              return op
+          def edit_form(b):
+              return next((f for f in Doc(b).root.desc() if f.tag=="form" and any(y.a.get("name")=="jform[title]" for y in f.desc())),None)
+          def edit(op,id):
+              url=base+"/administrator/index.php?option=com_modules&task=module.edit&id="+str(id)
+              end,b=get(op,url)
+              f=edit_form(b)
+              assert f is not None,"CMS edit form absent"
+              values=dict(inputs(f))
+              ids={n.a.get("value") for n in f.desc() if n.tag=="input" and n.a.get("name") in ("jform[id]","id") and n.a.get("value","").isdigit() and int(n.a["value"])>0}
+              ids.update(U.parse_qs(U.urlsplit(end).query).get("id",[]))
+              assert ids=={str(id)},"Wrong module ID"
+              return end,f,values
+          def submit(op,end,f,data):
+              action=U.urljoin(end,f.a.get("action",""));assert safe(action) and U.urlsplit(action).path.startswith("/administrator/")
+              assert any(re.fullmatch(r"[a-fA-F0-9]{32}",k) and v=="1" for k,v in data),"CSRF token missing"
+              request=R.Request(action,data=U.urlencode(data).encode(),headers={"Referer":end,"Origin":base,"Content-Type":"application/x-www-form-urlencoded"})
+              with op.open(request,timeout=50) as res:return res.geturl(),res.read(4000000)
+          def cancel(op,end,f):
+              try:submit(op,end,f,replace_field(inputs(f),"task","module.cancel"))
+              except Exception:log("Module check-in","NOT_CONFIRMED")
+          def native_slides(b):
+              doc=Doc(b)
+              slider=next((n for n in doc.root.desc() if n.a.get("id")=="ais_130" and n.cls("ari-image-slider")),None)
+              if not slider:return []
+              out=[]
+              for n in slider.desc():
+                  if n.tag=="img" and n.cls("imageslider-item"):
+                      p=U.urlsplit(U.urljoin(base+"/",n.a.get("src","")))
+                      assert p.hostname=="pse.vn" and p.path.startswith("/images/banners/")
+                      out.append(U.unquote(p.path.rsplit("/",1)[-1]))
+              return out
+          def public_page(url):
+              op=R.build_opener(Redirect())
+              return get(op,url)[1]
+          def render_image(data):
+              # Preserve the entire supplied artwork, centered in native 1366x450.
+              # Extend only the outermost source colors into the side margins.
+              # No distortion, no cropping, no new text or logo.
+              im=Image.open(io.BytesIO(data)).convert("RGB")
+              assert 1.97<im.width/im.height<2.03
+              fit=ImageOps.contain(im,(1366,450),Image.Resampling.LANCZOS)
+              w,h=fit.size;left=(1366-w)//2;right=1366-w-left;top=(450-h)//2
+              assert h==450 and left>=0 and right>=0
+              canvas=Image.new("RGB",(1366,450))
+              if left:
+                  edge=fit.crop((0,0,1,h)).resize((left,h),Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(3))
+                  canvas.paste(edge,(0,top))
+              if right:
+                  edge=fit.crop((w-1,0,w,h)).resize((right,h),Image.Resampling.BILINEAR).filter(ImageFilter.GaussianBlur(3))
+                  canvas.paste(edge,(left+w,top))
+              canvas.paste(fit,(left,top))
+              buf=io.BytesIO();canvas.save(buf,"JPEG",quality=90,optimize=True,progressive=False,subsampling=0)
+              return buf.getvalue(),fit.size
+          def source_bytes(name):
+              ftp.cwd(root)
+              return read("images/pse-product-banners/"+name)
+          def add_image(name,data):
+              ftp.cwd(root);ftp.cwd("images/banners")
+              if name in names():
+                  assert read(name)==data,"Existing destination differs, refusing overwrite"
+                  log("Homepage banner already correct",name);ftp.cwd(root);return
+              tmp=".pse-home-"+os.environ["GITHUB_RUN_ID"]+"-"+name+".tmp"
+              assert tmp not in names()
+              try:
+                  ftp.storbinary("STOR "+tmp,io.BytesIO(data))
+                  assert read(tmp)==data,"Upload integrity failure"
+                  ftp.rename(tmp,name)
+                  assert read(name)==data,"Final integrity failure"
+              finally:
+                  if tmp in names():ftp.delete(tmp)
+              ftp.cwd(root)
+              log("Homepage banner uploaded",name+" "+str(len(data))+" bytes")
+          def clear_group(group):
+              assert group in ("page","mod_ariimageslider","mod_custom","com_modules")
+              ftp.cwd(root)
+              try:ftp.cwd("cache/"+group)
+              except ftplib.error_perm:
+                  log("Cache group",group+" absent");return 0
+              pat=re.compile(r"[0-9a-fA-F]{32}-cache-"+re.escape(group)+r"-[0-9a-fA-F]{32}\.php")
+              candidates=[n for n in names() if pat.fullmatch(n)]
+              for n in candidates:
+                  try:ftp.delete(n)
+                  except ftplib.error_perm as e:
+                      if not str(e).startswith("550"):raise
+              log("Cache group cleared",group+" "+str(len(candidates)))
+              ftp.cwd(root)
+              return len(candidates)
+          def make_override(core):
+              s=core.decode("utf-8")
+              candidates=[]
+              for m in re.finditer(r'<div\b[^>]*class\s*=\s*["\x27]page-header["\x27][^>]*>',s,re.I):
+                  depth=1
+                  for tag in re.finditer(r'</?div\b[^>]*>',s[m.end():],re.I):
+                      depth+=(-1 if tag.group(0).startswith("</") else 1)
+                      if depth==0:
+                          end=m.end()+tag.end()
+                          block=s[m.start():end]
+                          if re.search(r'<h2\b',block,re.I) and re.search(r'(item->title|show_title)',block):candidates.append(end)
+                          break
+              assert len(candidates)==1,"Article title wrapper not unique"
+              php_paths=",\n        ".join("'"+x+"'" for x in targets)
+              injection="""
+          <?php
+          /* PSE_PRODUCT_BANNER_OVERRIDE_V1: only these seven product menu URLs. */
+          $pseBannerPath = JUri::getInstance()->getPath();
+          $pseBannerPaths = array(
+                  """+php_paths+"""
+          );
+          if (in_array($pseBannerPath, $pseBannerPaths, true))
+          {
+              $pseBannerModules = JModuleHelper::getModules('pse-product-banner');
+              if (!empty($pseBannerModules))
+              {
+                  $pseBannerDoc = JFactory::getDocument();
+                  $pseBannerDoc->addStyleSheet(JUri::root(true) . '/images/pse-product-banners/banner.css?v=1');
+                  $pseBannerDoc->addScript(JUri::root(true) . '/images/pse-product-banners/banner.js?v=1');
+                  foreach ($pseBannerModules as $pseBannerModule)
+                  {
+                      echo JModuleHelper::renderModule($pseBannerModule, array('style' => 'none'));
+                  }
+              }
+          }
+          ?>
+          """
+              return (s[:candidates[0]]+"\n"+injection+s[candidates[0]:]).encode("utf-8")
+          # Confirm the existing home module and its settings before touching hosting.
+          op=admin_opener()
+          home_url,home_form,home_values=edit(op,130)
+          expected={"jform[title]":"Banner trang chủ","jform[module]":"mod_ariimageslider","jform[position]":"banner","jform[published]":"1","jform[params][path]":"images/banners/","jform[params][width]":"1366","jform[params][height]":"450","jform[params][sortBy]":"filename","jform[params][sortDir]":"asc"}
+          assert all(home_values.get(k)==v for k,v in expected.items()),"Homepage module settings changed; no FTP writes"
+          cancel(op,home_url,home_form)
+          log("Native homepage module","PASS_ID_130_1366x450")
+          initial=native_slides(public_page(base+"/"))
+          assert old_names<=set(initial),"Existing homepage banner list changed unexpectedly"
+          assert len(initial)==len(set(initial)),"Duplicate source slides"
+          log("Original homepage slides",len(initial))
+          def connect_ftp():
+              raw=os.environ["FTP_SERVER"].strip();s=U.urlsplit(raw if "://" in raw else "//"+raw)
+              assert s.hostname and (s.port or 21)!=990 and s.scheme in ("","ftp","ftps") and not s.username and not s.password
+              ctx=ssl.create_default_context();ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+              for n in range(2):
+                  ftp=ftplib.FTP_TLS(context=ctx,timeout=30)
+                  try:ftp.connect(s.hostname,s.port or 21);ftp.auth();break
+                  except Exception:
+                      ftp.close()
+                      if n:raise
+                      time.sleep(2)
+              ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]);ftp.prot_p()
+              return ftp
+          ftp=connect_ftp()
+          def names():return {PurePosixPath(n.rstrip("/")).name for n in ftp.nlst()}
+          def read(path):
+              out=io.BytesIO()
+              def recv(c):
+                  if out.tell()+len(c)>3000000:raise ValueError("File too large")
+                  out.write(c)
+              ftp.retrbinary("RETR "+path,recv);return out.getvalue()
+          origin=ftp.pwd()
+          for candidate in (".","public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+              try:
+                  ftp.cwd(origin)
+                  if candidate!=".":ftp.cwd(candidate)
+                  if {"administrator","configuration.php"}<=names():break
+              except ftplib.error_perm:continue
+          else:raise RuntimeError("Cannot confirm Joomla root")
+          root=ftp.pwd()
+          try:
+              ftp.cwd(root);ftp.cwd("images/banners")
+              assert old_names<=names(),"Existing homepage images missing"
+              ftp.cwd(root)
+              for source,dest,digest in images:
+                  raw=source_bytes(source)
+                  assert hashlib.sha256(raw).hexdigest()==digest,"Source artwork hash mismatch"
+                  data,fit=render_image(raw)
+                  log("Artwork fit",dest+" "+str(fit)+" on 1366x450; no cropping")
+                  add_image(dest,data)
+                  assert hashlib.sha256(public_page(base+"/images/banners/"+dest)).digest()==hashlib.sha256(data).digest()
+              clear_group("mod_ariimageslider")
+              # A fresh page query must contain the old slides and the new files before
+              # removing the product module; stop safely if the existing module ignores them.
+              fresh=native_slides(public_page(base+"/?pse_home_move="+os.environ["GITHUB_RUN_ID"]))
+              log("Homepage fresh slides",json.dumps(fresh,ensure_ascii=False))
+              assert old_names|new_names<=set(fresh) and len(fresh)==len(set(fresh)),"Native homepage slider did not pick up both images"
+              assert fresh[:2]==[x[1] for x in images],"New banners not first"
+              log("Existing homepage slides preserved","PASS")
+              log("Two new homepage slides","PASS")
+              # Unpublish only the custom product module previously created for this change.
+              end,form,values=edit(op,202)
+              assert values.get("jform[title]")=="Banner san pham Phu My"
+              assert values.get("jform[module]")=="mod_custom" and values.get("jform[position]")=="pse-product-banner"
+              assert marker in values.get("jform[content]","") and all(x[0] in values["jform[content]"] for x in images)
+              if values.get("jform[published]")!="0":
+                  data=replace_field(inputs(form),"jform[published]","0")
+                  data=replace_field(data,"jform[id]","202")
+                  data=replace_field(data,"task","module.apply")
+                  submit(op,end,form,data)
+              end,form,values=edit(op,202)
+              assert values.get("jform[published]")=="0","Unpublish not confirmed"
+              cancel(op,end,form)
+              log("Product module unpublished","PASS_ID_202")
+              # Remove only the exact article override we created earlier; if it was
+              # independently edited, leave it intact now that its module is unpublished.
+              path="templates/esc_normal/html/com_content/article/default.php"
+              ftp.cwd(root)
+              try:current=read(path)
+              except ftplib.error_perm:current=None
+              if current is None:
+                  log("Product override","Already absent")
+              else:
+                  core=read("components/com_content/views/article/tmpl/default.php")
+                  expected=make_override(core).replace(b"/images/pse-product-banners/banner.css?v=1",b"/images/pse-product-banners/banner-v2.css").replace(b"/images/pse-product-banners/banner.js?v=1",b"/images/pse-product-banners/banner-v2.js")
+                  if current==expected:
+                      ftp.delete(path)
+                      log("Product override","REMOVED_EXACT_PREVIOUS_OVERRIDE")
+                  else:
+                      log("Product override","LEFT_UNCHANGED_OTHER_MODIFICATIONS_OR_CORE_CHANGE")
+              for group in ("mod_custom","com_modules","page"):clear_group(group)
+          finally:
+              try:ftp.close()
+              except Exception:pass
+          # Verify canonical URLs without cache-busting parameters.
+          def check(path):
+              try:
+                  b=public_page(base+path)
+                  if path=="/":
+                      files=native_slides(b)
+                      assert len(files)==len(set(files)) and old_names|new_names<=set(files) and files[:2]==[x[1] for x in images]
+                      return "PASS_HOME_"+str(len(files))
+                  assert marker.encode() not in b and b"banner-v2.js" not in b
+                  assert not any(("/images/banners/"+name).encode() in b for name in new_names)
+                  assert b"item-page" in b
+                  return "PASS_PRODUCT_NO_BANNER"
+              except Exception as e:return "FAIL_"+type(e).__name__
+          paths=["/"]+targets+[targets[3]+"?utm_source=chatgpt.com"]
+          with ThreadPoolExecutor(max_workers=4) as ex:results=list(ex.map(check,paths))
+          for p,r in zip(paths,results):log("Canonical QA",p+" "+r)
+          assert all(r.startswith("PASS") for r in results),"Frontend verification incomplete"
+          log("Product pages without slider","7/7")
+          PY
+      - name: Install Chromium test dependencies
+        run: |
+          python -m pip install --disable-pip-version-check -q playwright
+          python -m playwright install chromium
+      - name: Verify real homepage slider and product page in Chromium
+        run: |
+          python - <<'PY'
+          from playwright.sync_api import sync_playwright
+          import time,json
+          home="https://pse.vn/"
+          product=home+"hoat-dong-kinh-doanh/san-pham/phan-bon-sinh-hoc.html"
+          first="0-01-bo-phan-bon-phu-my.jpg"
+          second="0-02-phu-my-xanh-def.jpg"
+          old={"1-Abcddl.jpg","1-Ai.png","2-slide-021.jpg","2-slide-022.jpg","4-slide-002.JPG","5-slide-001.jpg","6-slide-001.jpg","silde-021.jpg","slide-001.jpg","slide-003.jpg","slide-0041.JPG"}
+          def log(k,v):print(k+": "+json.dumps(v,ensure_ascii=False),flush=True)
+          def state(page):
+              return page.evaluate("""() => {
+                const root=document.querySelector('#ais_130'), w=document.querySelector('#ais_130_wrapper');
+                if(!root||!w)return {present:false};
+                const main=root.querySelector('img.nivo-main-image');
+                const list=Array.from(root.querySelectorAll('img.imageslider-item')).map(x=>decodeURIComponent(x.getAttribute('src').split('/').pop()));
+                const nav=Array.from(w.querySelectorAll('.nivo-controlNav a'));
+                const rect=main?.getBoundingClientRect();
+                return {present:true,slides:list,controls:nav.length,active:nav.findIndex(x=>x.classList.contains('active')),main:main?decodeURIComponent(main.getAttribute('src').split('/').pop()):null,loaded:!!main?.complete&&main.naturalWidth>0,visible:!!rect&&rect.width>0&&rect.height>0&&getComputedStyle(main).display!=='none'&&getComputedStyle(main).visibility!=='hidden',width:rect?.width,height:rect?.height,naturalWidth:main?.naturalWidth,naturalHeight:main?.naturalHeight};
+              }""")
+          def wait_image(page,name,timeout=20):
+              start=time.monotonic()
+              while time.monotonic()-start<timeout:
+                  s=state(page)
+                  if s.get("main")==name and s.get("loaded") and s.get("visible"):return s
+                  page.wait_for_timeout(250)
+              return state(page)
+          def good(s,name):
+              return s.get("main")==name and s.get("loaded") and s.get("visible")
+          failures=[]
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              for label,width,height in (("desktop",1440,900),("mobile",390,844)):
+                  page=browser.new_page(viewport={"width":width,"height":height},reduced_motion="no-preference")
+                  try:
+                      page.goto(home,wait_until="load",timeout=90000)
+                      page.mouse.move(0,height-1)
+                      page.locator("#ais_130").wait_for(timeout=15000)
+                      s=wait_image(page,first)
+                      log(label+" initial",s)
+                      assert good(s,first) and old|{first,second}<=set(s["slides"]),"First image or slide inventory"
+                      assert s["controls"]>=13,"Missing native navigation"
+                      page.locator("#ais_130_wrapper .nivo-controlNav a").nth(1).click(timeout=7000)
+                      s2=wait_image(page,second,10)
+                      log(label+" second banner",s2)
+                      assert good(s2,second),"Second image did not render"
+                      page.locator("#ais_130_wrapper .nivo-controlNav a").nth(2).click(timeout=7000)
+                      s3=wait_image(page,s["slides"][2],10)
+                      log(label+" original banner",s3)
+                      assert good(s3,s["slides"][2]),"Old banner did not render"
+                      page.goto(product,wait_until="domcontentloaded",timeout=45000)
+                      assert page.locator(".pse-product-banners").count()==0
+                      assert page.locator("div.item-page").count()>=1
+                      log(label+" product slider absent","PASS")
+                  except Exception as e:
+                      failures.append(label)
+                      log(label+" failure",{"type":type(e).__name__,"reason":str(e)[:200],"state":state(page)})
+                  finally:page.close()
+              browser.close()
+          log("Browser failures",failures)
+          if failures:raise SystemExit(1)
+          PY
