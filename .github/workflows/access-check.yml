@@ -1,0 +1,123 @@
+name: Read-only access check
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/access-check.yml'
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Check encrypted hosting access and CMS login
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          WP_ADMIN_USERNAME: ${{ secrets.WP_ADMIN_USERNAME }}
+          WP_ADMIN_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, ssl, ftplib, re, urllib.parse, urllib.request, http.cookiejar
+          from html.parser import HTMLParser
+          from urllib.error import HTTPError
+          results = []
+          def report(label, state):
+              line = f"{label}: {state}"
+              results.append(line)
+              print(line, flush=True)
+          def present(*names):
+              return all(os.getenv(n) for n in names)
+          if present("FTP_SERVER", "FTP_USERNAME", "FTP_PASSWORD"):
+              report("Hosting secrets", "PRESENT")
+              try:
+                  raw = os.environ["FTP_SERVER"].strip()
+                  server = urllib.parse.urlsplit(raw if "://" in raw else "//" + raw)
+                  host, port = server.hostname, server.port or 21
+                  if not host or port == 990 or server.scheme not in ("", "ftp", "ftps"):
+                      report("FTPS", "UNSUPPORTED_SERVER_FORMAT_OR_PROTOCOL")
+                  else:
+                      with ftplib.FTP_TLS(context=ssl.create_default_context(), timeout=20) as ftp:
+                          ftp.connect(host, port)
+                          ftp.login(os.environ["FTP_USERNAME"], os.environ["FTP_PASSWORD"])
+                          ftp.prot_p()
+                          report("FTPS login", "PASS")
+                          ftp.pwd()
+                          names = {n.rstrip("/").split("/")[-1] for n in ftp.nlst()}
+                          report("FTPS directory read", "PASS")
+                          report("CMS files in FTP login directory", "JOOMLA_MARKERS" if {"administrator", "configuration.php"} <= names else "NOT_CONFIRMED")
+              except ftplib.error_perm:
+                  report("FTPS", "PERMISSION_OR_AUTH_FAILURE")
+              except ssl.SSLError:
+                  report("FTPS", "TLS_VALIDATION_OR_NEGOTIATION_FAILURE")
+              except Exception as e:
+                  report("FTPS", "FAILED_" + type(e).__name__)
+          else:
+              report("Hosting secrets", "MISSING")
+          class Forms(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms, self.current = [], None
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "form":
+                      self.current = {"action": a.get("action") or "", "method": a.get("method") or "get", "fields": []}
+                      self.forms.append(self.current)
+                  elif tag == "input" and self.current is not None and a.get("name"):
+                      self.current["fields"].append(a)
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self.current = None
+          def same_origin(url):
+              u = urllib.parse.urlsplit(url)
+              return u.scheme == "https" and u.hostname == "pse.vn" and u.port in (None,443) and not u.username and not u.password
+          class LocalRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+          def read(opener, req):
+              with opener.open(req, timeout=20) as response:
+                  return response.geturl(), response.read(2_000_000).decode("utf-8", "replace")
+          if present("WP_ADMIN_USERNAME", "WP_ADMIN_PASSWORD"):
+              report("CMS secrets", "PRESENT")
+              try:
+                  opener = urllib.request.build_opener(LocalRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+                  opener.addheaders = [("User-Agent", "Mozilla/5.0 (compatible; PSE owner access check)")]
+                  url, html = read(opener, "https://pse.vn/administrator/")
+                  report("Administrator endpoint", "PASS")
+                  parser = Forms()
+                  parser.feed(html)
+                  form = next((f for f in parser.forms if any(i.get("type", "").lower()=="password" for i in f["fields"])), None)
+                  if not form or form["method"].lower() != "post":
+                      report("CMS login", "LOGIN_FORM_NOT_CONFIRMED")
+                  else:
+                      fields = form["fields"]
+                      user = next((i for i in fields if i["name"].lower() in ("username", "user", "log", "email")), None)
+                      password = next((i for i in fields if i.get("type", "").lower()=="password"), None)
+                      action = urllib.parse.urljoin(url, form["action"])
+                      if not user or not password or not same_origin(action):
+                          report("CMS login", "SAFE_FORM_VALIDATION_FAILED")
+                      else:
+                          data = {i["name"]: i.get("value") or "" for i in fields if i.get("type", "").lower() == "hidden"}
+                          data[user["name"]] = os.environ["WP_ADMIN_USERNAME"]
+                          data[password["name"]] = os.environ["WP_ADMIN_PASSWORD"]
+                          req = urllib.request.Request(action, urllib.parse.urlencode(data).encode(), headers={"Referer":url,"Origin":"https://pse.vn","Content-Type":"application/x-www-form-urlencoded"})
+                          end, body = read(opener, req)
+                          p2 = Forms()
+                          p2.feed(body)
+                          still_login = any(i.get("type","").lower()=="password" for f in p2.forms for i in f["fields"])
+                          lower = body.lower()
+                          logout = bool(re.search(r"task(?:=|%3d)(?:user\.)?logout|wp-login\.php\?action=logout|com_login[^\s\"'<>]{0,100}logout", lower))
+                          dashboard = ("option=com_cpanel" in lower or "option=com_content" in lower or "option=com_users" in lower or "wp-admin-bar-logout" in lower)
+                          report("CMS login", "PASS_DASHBOARD" if logout and dashboard and not still_login else "NOT_CONFIRMED_LOGIN_OR_MFA")
+              except HTTPError as e:
+                  report("CMS", "HTTP_" + str(e.code))
+              except Exception as e:
+                  report("CMS", "FAILED_" + type(e).__name__)
+          else:
+              report("CMS secrets", "MISSING")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Read-only access check\n\n" + "\n".join("- " + line for line in results) + "\n")
+          PY
