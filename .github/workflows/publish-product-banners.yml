@@ -139,10 +139,13 @@ jobs:
                       n=n.parent
                   return out
               selected=set()
-              for name in products.values():
+              for slug,name in products.items():
                   k=normalize(name)
-                  match=[x for x in checkboxes if title(x)==k or title(x).lstrip("-–— \u00a0")==k]
-                  under=[x for x in match if any(y=="sản phẩm" or y.endswith(" sản phẩm") for y in parents(x))]
+                  def label_matches(x):
+                      lab=title(x).lstrip("-–— \u00a0")
+                      return lab==k or (lab.startswith(k+" (") and re.search(r"\(\s*:\s*"+re.escape(slug)+r"\s*\)",lab) is not None)
+                  match=[x for x in checkboxes if label_matches(x)]
+                  under=[x for x in match if any(y=="sản phẩm" or y.startswith("sản phẩm (") or y.endswith(" sản phẩm") for y in parents(x))]
                   if len(under)==1:match=under
                   if not match:
                       candidates=[title(x) for x in checkboxes if k in title(x)]
