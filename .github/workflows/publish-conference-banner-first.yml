@@ -1,0 +1,236 @@
+name: Publish conference banner first on homepage slider
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/publish-conference-banner-first.yml'
+permissions:
+  contents: read
+concurrency:
+  group: pse-home-slider-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publish banner through existing ARI homepage slider
+        env:
+          FTP_SERVER: ${{ secrets.FTP_SERVER }}
+          FTP_USERNAME: ${{ secrets.FTP_USERNAME }}
+          FTP_PASSWORD: ${{ secrets.FTP_PASSWORD }}
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64, ftplib, hashlib, http.cookiejar, io, os, re, ssl, time
+          import urllib.parse as U, urllib.request as R
+          from html.parser import HTMLParser
+          from pathlib import PurePosixPath
+
+          BASE = "https://pse.io.vn"
+          NAME = "0-00-hoi-nghi-2026.jpg"
+          EXPECTED_SHA = "e3e7f78580dff621f32a9acc0f3e571b6a0d0d0f56a566990646441985fc3488"
+          ASSET = ".github/pse-assets/home-banner-hoi-nghi-2026.jpg.b64"
+
+          def log(k,v): print(f"{k}: {v}", flush=True)
+
+          def safe(url):
+              p=U.urlsplit(url)
+              return p.scheme=="https" and p.hostname=="pse.io.vn" and p.port in (None,443) and not p.username and not p.password
+
+          class Redirect(R.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not safe(newurl): raise ValueError("cross-origin redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          def get(op, url, timeout=25):
+              assert safe(url)
+              req=R.Request(url, headers={"User-Agent":"Mozilla/5.0 (compatible; PSE owner banner publish)","Cache-Control":"no-cache"})
+              with op.open(req, timeout=timeout) as res:
+                  return res.geturl(), res.read(4_000_000)
+
+          class FormParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.forms=[]; self.current=None
+              def handle_starttag(self,t,a):
+                  d=dict(a)
+                  if t=="form":
+                      self.current={"action":d.get("action") or "","method":d.get("method") or "get","fields":[]}
+                      self.forms.append(self.current)
+                  elif t in ("input","textarea","select","option") and self.current is not None:
+                      self.current["fields"].append((t,d))
+              def handle_endtag(self,t):
+                  if t=="form": self.current=None
+
+          def parse_inputs(form, html):
+              # This check only needs hidden/text input values from Joomla's module edit form.
+              p=HTMLParser()
+              data=[]
+              for m in re.finditer(r'<input\b([^>]*)>', html, re.I):
+                  attrs=dict(re.findall(r'([\w\[\]-]+)\s*=\s*["\x27]([^"\x27]*)["\x27]',m.group(1)))
+                  name=attrs.get("name")
+                  if name: data.append((name,attrs.get("value","")))
+              return data
+
+          def admin_opener():
+              op=R.build_opener(Redirect(),R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+              end,b=get(op,BASE+"/administrator/")
+              html=b.decode("utf-8","replace")
+              m=re.search(r'<form\b[^>]*action=["\x27]([^"\x27]*)["\x27][^>]*>(.*?)</form>',html,re.I|re.S)
+              if not m: raise RuntimeError("login form missing")
+              body=m.group(2)
+              fields=dict(re.findall(r'<input\b[^>]*name=["\x27]([^"\x27]+)["\x27][^>]*value=["\x27]([^"\x27]*)["\x27][^>]*>',body,re.I))
+              user_name="username" if "username" in body.lower() else "user"
+              # Robustly capture actual username/password input names.
+              um=re.search(r'<input\b[^>]*name=["\x27]([^"\x27]+)["\x27][^>]*(?:type=["\x27](?:text|email)["\x27]|autocomplete=["\x27]username["\x27])',body,re.I)
+              pm=re.search(r'<input\b[^>]*name=["\x27]([^"\x27]+)["\x27][^>]*type=["\x27]password["\x27]',body,re.I)
+              if not pm: pm=re.search(r'<input\b[^>]*type=["\x27]password["\x27][^>]*name=["\x27]([^"\x27]+)["\x27]',body,re.I)
+              if um: user_name=um.group(1)
+              elif re.search(r'name=["\x27]username["\x27]',body,re.I): user_name="username"
+              if not pm: raise RuntimeError("password input missing")
+              pass_name=pm.group(1)
+              fields[user_name]=os.environ["CMS_USER"]
+              fields[pass_name]=os.environ["CMS_PASSWORD"]
+              action=U.urljoin(end,m.group(1))
+              if not safe(action): raise RuntimeError("unsafe login action")
+              req=R.Request(action,U.urlencode(fields).encode(),headers={"Referer":end,"Origin":BASE,"Content-Type":"application/x-www-form-urlencoded"})
+              with op.open(req,timeout=30) as res: dash=res.read(4_000_000)
+              if not re.search(rb"task(?:=|%3[dD])(?:user\.)?logout|com_login[^\s\"'<>]{0,100}logout",dash,re.I):
+                  raise RuntimeError("dashboard login not confirmed")
+              log("CMS login","PASS")
+              return op
+
+          def verify_module(op):
+              url=BASE+"/administrator/index.php?option=com_modules&task=module.edit&id=130"
+              end,b=get(op,url)
+              html=b.decode("utf-8","replace")
+              checks={
+                "jform[title]":"Banner trang chủ",
+                "jform[module]":"mod_ariimageslider",
+                "jform[position]":"banner",
+                "jform[published]":"1",
+                "jform[params][path]":"images/banners/",
+                "jform[params][width]":"1366",
+                "jform[params][height]":"450",
+                "jform[params][sortBy]":"filename",
+                "jform[params][sortDir]":"asc",
+              }
+              for name,val in checks.items():
+                  pat=rf'name=["\x27]{re.escape(name)}["\x27][^>]*value=["\x27]{re.escape(val)}["\x27]|value=["\x27]{re.escape(val)}["\x27][^>]*name=["\x27]{re.escape(name)}["\x27]'
+                  if not re.search(pat,html,re.I):
+                      # Selects/options are rendered differently; fall back to exact name/value presence nearby.
+                      pos=html.find('name="'+name+'"')
+                      if pos<0: pos=html.find("name='"+name+"'")
+                      segment=html[pos:pos+2500] if pos>=0 else ""
+                      if val not in segment:
+                          raise RuntimeError("homepage module setting changed: "+name)
+              log("Homepage slider module","PASS_ID_130_FILENAME_ASC")
+
+          raw=base64.b64decode(open(ASSET,"rb").read(),validate=True)
+          if hashlib.sha256(raw).hexdigest()!=EXPECTED_SHA: raise RuntimeError("asset hash mismatch")
+          if not raw.startswith(b"\xff\xd8"): raise RuntimeError("asset is not JPEG")
+          log("Banner asset",f"PASS {len(raw)} bytes")
+
+          op=admin_opener()
+          verify_module(op)
+
+          server=U.urlsplit(os.environ["FTP_SERVER"].strip() if "://" in os.environ["FTP_SERVER"] else "//"+os.environ["FTP_SERVER"].strip())
+          if not server.hostname or (server.port or 21)==990 or server.scheme not in ("","ftp","ftps"):
+              raise RuntimeError("unsupported FTPS endpoint")
+          ctx=ssl.create_default_context(); ctx.minimum_version=ssl.TLSVersion.TLSv1_2
+          ftp=ftplib.FTP_TLS(context=ctx,timeout=25)
+          ftp.connect(server.hostname,server.port or 21); ftp.auth()
+          ftp.login(os.environ["FTP_USERNAME"],os.environ["FTP_PASSWORD"]); ftp.prot_p()
+          log("FTPS login","PASS")
+
+          def names(): return {PurePosixPath(x.rstrip("/")).name for x in ftp.nlst()}
+          def read(path,limit=4_000_000):
+              out=io.BytesIO()
+              def recv(c):
+                  if out.tell()+len(c)>limit: raise RuntimeError("remote file too large")
+                  out.write(c)
+              ftp.retrbinary("RETR "+path,recv)
+              return out.getvalue()
+
+          origin=ftp.pwd()
+          root=None
+          for candidate in (".","public_html","domains/pse.io.vn/public_html","pse.io.vn/public_html","domains/pse.vn/public_html","pse.vn/public_html","www"):
+              try:
+                  ftp.cwd(origin)
+                  if candidate!=".": ftp.cwd(candidate)
+                  if {"administrator","configuration.php"}<=names():
+                      root=ftp.pwd(); break
+              except ftplib.error_perm:
+                  continue
+          if not root: raise RuntimeError("Joomla root not found")
+
+          try:
+              ftp.cwd(root); ftp.cwd("images/banners")
+              existing=names()
+              if NAME in existing:
+                  current=read(NAME)
+                  if hashlib.sha256(current).hexdigest()!=EXPECTED_SHA:
+                      raise RuntimeError("destination exists with different bytes")
+                  log("Banner upload","ALREADY_IDENTICAL")
+              else:
+                  tmp=".upload-"+os.environ["GITHUB_RUN_ID"]+"-"+NAME
+                  try:
+                      ftp.storbinary("STOR "+tmp,io.BytesIO(raw))
+                      if hashlib.sha256(read(tmp)).hexdigest()!=EXPECTED_SHA: raise RuntimeError("temp upload mismatch")
+                      ftp.rename(tmp,NAME)
+                      if hashlib.sha256(read(NAME)).hexdigest()!=EXPECTED_SHA: raise RuntimeError("final upload mismatch")
+                  finally:
+                      if tmp in names():
+                          try: ftp.delete(tmp)
+                          except Exception: pass
+                  log("Banner upload","PASS_"+NAME)
+
+              for group in ("mod_ariimageslider","page"):
+                  ftp.cwd(root)
+                  try: ftp.cwd("cache/"+group)
+                  except ftplib.error_perm:
+                      log("Cache",group+" absent"); continue
+                  rx=re.compile(r"[0-9a-fA-F]{32}-cache-"+re.escape(group)+r"-[0-9a-fA-F]{32}\.php")
+                  removed=0
+                  for n in list(names()):
+                      if rx.fullmatch(n):
+                          try: ftp.delete(n); removed+=1
+                          except ftplib.error_perm: pass
+                  log("Cache cleared",group+" "+str(removed))
+          finally:
+              try: ftp.close()
+              except Exception: pass
+
+          # Verify exact public image bytes.
+          _,public_img=get(R.build_opener(Redirect()),BASE+"/images/banners/"+NAME)
+          if hashlib.sha256(public_img).hexdigest()!=EXPECTED_SHA: raise RuntimeError("public image hash mismatch")
+          log("Public image","PASS")
+
+          class SliderParser(HTMLParser):
+              def __init__(self):
+                  super().__init__(); self.depth=0; self.inside=False; self.items=[]
+              def handle_starttag(self,t,a):
+                  d=dict(a)
+                  if not self.inside and d.get("id")=="ais_130":
+                      self.inside=True; self.depth=1
+                  elif self.inside:
+                      if t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"): self.depth+=1
+                      if t=="img" and "imageslider-item" in d.get("class","").split():
+                          src=U.urljoin(BASE+"/",d.get("src","")); p=U.urlsplit(src)
+                          if p.hostname=="pse.io.vn" and "/images/banners/" in p.path:
+                              self.items.append(U.unquote(p.path.rsplit("/",1)[-1]))
+              def handle_endtag(self,t):
+                  if self.inside and t not in ("area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr"):
+                      self.depth-=1
+                      if self.depth<=0: self.inside=False
+
+          _,home=get(R.build_opener(Redirect()),BASE+"/?banner_publish="+os.environ["GITHUB_RUN_ID"])
+          p=SliderParser(); p.feed(home.decode("utf-8","replace"))
+          if not p.items: raise RuntimeError("homepage slider not found")
+          log("Homepage slides",",".join(p.items[:6]))
+          if p.items[0]!=NAME: raise RuntimeError("new banner is not first")
+          if len(p.items)!=len(set(p.items)): raise RuntimeError("duplicate slider items")
+          log("First homepage banner","PASS_"+NAME)
+          PY
