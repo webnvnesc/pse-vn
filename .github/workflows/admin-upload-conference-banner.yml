@@ -1,0 +1,185 @@
+name: Upload conference banner through Joomla Media Manager
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/admin-upload-conference-banner.yml'
+permissions:
+  contents: read
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v4
+      - name: Upload via Joomla administrator and verify slider
+        env:
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import base64, hashlib, http.cookiejar, os, re, urllib.parse as U, urllib.request as R, uuid
+          from html.parser import HTMLParser
+          from urllib.error import HTTPError
+
+          BASE="https://pse.io.vn"
+          NAME="0-00-hoi-nghi-2026.jpg"
+          SHA="e3e7f78580dff621f32a9acc0f3e571b6a0d0d0f56a566990646441985fc3488"
+          raw=base64.b64decode(open(".github/pse-assets/home-banner-hoi-nghi-2026.jpg.b64","rb").read(),validate=True)
+          assert hashlib.sha256(raw).hexdigest()==SHA
+
+          def log(k,v): print(f"{k}: {v}",flush=True)
+          def same(url):
+              p=U.urlsplit(url)
+              return p.scheme=="https" and p.hostname=="pse.io.vn" and p.port in (None,443) and not p.username and not p.password
+
+          class Redirect(R.HTTPRedirectHandler):
+              def redirect_request(self,req,fp,code,msg,headers,newurl):
+                  if not same(newurl): raise RuntimeError("cross-origin redirect")
+                  return super().redirect_request(req,fp,code,msg,headers,newurl)
+
+          class Forms(HTMLParser):
+              def __init__(self):
+                  super().__init__();self.forms=[];self.current=None
+              def handle_starttag(self,t,a):
+                  d=dict(a)
+                  if t=="form":
+                      self.current={"action":d.get("action") or "","method":d.get("method") or "get","id":d.get("id") or "","enctype":d.get("enctype") or "","fields":[]}
+                      self.forms.append(self.current)
+                  elif t=="input" and self.current is not None and d.get("name"):
+                      self.current["fields"].append(d)
+              def handle_endtag(self,t):
+                  if t=="form":self.current=None
+
+          def read(op,req,limit=4_000_000):
+              with op.open(req,timeout=15) as res:
+                  return res.geturl(),res.read(limit)
+
+          op=R.build_opener(Redirect(),R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+          op.addheaders=[("User-Agent","Mozilla/5.0 (compatible; PSE owner admin upload)")]
+
+          # Login using the same form logic already verified for pse.io.vn.
+          url,html_b=read(op,BASE+"/administrator/")
+          html=html_b.decode("utf-8","replace")
+          p=Forms();p.feed(html)
+          form=next((f for f in p.forms if any(x.get("type","").lower()=="password" for x in f["fields"])),None)
+          assert form and form["method"].lower()=="post"
+          user=next((x for x in form["fields"] if x["name"].lower() in ("username","user","log","email")),None)
+          pwd=next((x for x in form["fields"] if x.get("type","").lower()=="password"),None)
+          assert user and pwd
+          data=[(x["name"],x.get("value") or "") for x in form["fields"] if x.get("type","").lower()=="hidden"]
+          data+=[(user["name"],os.environ["CMS_USER"]),(pwd["name"],os.environ["CMS_PASSWORD"])]
+          action=U.urljoin(url,form["action"]);assert same(action)
+          req=R.Request(action,U.urlencode(data).encode(),headers={"Referer":url,"Origin":BASE,"Content-Type":"application/x-www-form-urlencoded"})
+          end,dash=read(op,req)
+          assert re.search(rb"task(?:=|%3[dD])(?:user\.)?logout|com_login[^\s\"'<>]{0,100}logout",dash,re.I)
+          log("CMS login","PASS")
+
+          # Locate the site's actual Media Manager upload form for /images/banners.
+          upload_form=None;media_end=None
+          for media_url in (
+              BASE+"/administrator/index.php?option=com_media&view=images&tmpl=component&folder=banners",
+              BASE+"/administrator/index.php?option=com_media&view=media&folder=banners",
+              BASE+"/administrator/index.php?option=com_media&folder=banners",
+          ):
+              try:
+                  media_end,media_b=read(op,media_url)
+              except HTTPError:
+                  continue
+              q=Forms();q.feed(media_b.decode("utf-8","replace"))
+              upload_form=next((f for f in q.forms if any(x.get("type","").lower()=="file" for x in f["fields"])),None)
+              if upload_form:break
+          assert upload_form,"Media upload form not found"
+          file_field=next(x for x in upload_form["fields"] if x.get("type","").lower()=="file")
+          field_name=file_field["name"]
+          upload_action=U.urljoin(media_end,upload_form["action"]);assert same(upload_action)
+          up=U.urlsplit(upload_action);qs=U.parse_qsl(up.query,keep_blank_values=True)
+          if not any(k=="folder" for k,v in qs):qs.append(("folder","banners"))
+          upload_action=U.urlunsplit((up.scheme,up.netloc,up.path,U.urlencode(qs),up.fragment))
+          hidden=[(x["name"],x.get("value") or "") for x in upload_form["fields"] if x.get("type","").lower()=="hidden"]
+          if not any(k=="folder" for k,v in hidden):hidden.append(("folder","banners"))
+          log("Media upload form","PASS field="+field_name)
+
+          # If a previous attempt already uploaded identical bytes, do not overwrite.
+          def public_get(path):
+              with op.open(R.Request(BASE+path,headers={"Cache-Control":"no-cache"}),timeout=15) as res:return res.read(4_000_000)
+          already=False
+          try:
+              existing=public_get("/images/banners/"+NAME)
+              if hashlib.sha256(existing).hexdigest()==SHA:
+                  already=True;log("Media upload","ALREADY_IDENTICAL")
+              else:
+                  raise RuntimeError("existing public file differs")
+          except HTTPError as e:
+              if e.code!=404:raise
+
+          if not already:
+              boundary="----PSE"+uuid.uuid4().hex
+              chunks=[]
+              for k,v in hidden:
+                  chunks += [f"--{boundary}\r\n".encode(),f'Content-Disposition: form-data; name="{k}"\r\n\r\n'.encode(),str(v).encode(),b"\r\n"]
+              chunks += [
+                  f"--{boundary}\r\n".encode(),
+                  f'Content-Disposition: form-data; name="{field_name}"; filename="{NAME}"\r\n'.encode(),
+                  b"Content-Type: image/jpeg\r\n\r\n",raw,b"\r\n",
+                  f"--{boundary}--\r\n".encode()
+              ]
+              body=b"".join(chunks)
+              req=R.Request(upload_action,body,headers={
+                  "Referer":media_end,"Origin":BASE,
+                  "Content-Type":"multipart/form-data; boundary="+boundary,
+                  "Content-Length":str(len(body))
+              })
+              try:
+                  upload_end,upload_resp=read(op,req)
+              except HTTPError as e:
+                  err=e.read(500000).decode("utf-8","replace")
+                  raise RuntimeError("Media upload HTTP "+str(e.code)+" "+re.sub(r"\s+"," ",err)[:200])
+              log("Media upload response","HTTP_PASS")
+              public=public_get("/images/banners/"+NAME)
+              assert hashlib.sha256(public).hexdigest()==SHA,"public image hash mismatch"
+              log("Media upload","PASS_"+NAME)
+
+          # Clear frontend cache through Joomla admin (same operation as System > Clear Cache > Select All > Delete).
+          cache_url=BASE+"/administrator/index.php?option=com_cache&filter_client_id=0"
+          cache_end,cache_b=read(op,cache_url)
+          cache_html=cache_b.decode("utf-8","replace")
+          cp=Forms();cp.feed(cache_html)
+          cache_form=next((f for f in cp.forms if any(x.get("name")=="cid[]" for x in f["fields"])),None)
+          if cache_form:
+              cids=[x.get("value") for x in cache_form["fields"] if x.get("name")=="cid[]" and x.get("value")]
+              cdata=[(x["name"],x.get("value") or "") for x in cache_form["fields"] if x.get("type","").lower()=="hidden" and x.get("name")]
+              cdata=[(k,v) for k,v in cdata if k!="task"]+[("task","delete")]
+              cdata += [("cid[]",x) for x in cids]
+              caction=U.urljoin(cache_end,cache_form["action"]);assert same(caction)
+              creq=R.Request(caction,U.urlencode(cdata).encode(),headers={"Referer":cache_end,"Origin":BASE,"Content-Type":"application/x-www-form-urlencoded"})
+              read(op,creq)
+              log("Joomla frontend cache clear","PASS groups="+str(len(cids)))
+          else:
+              log("Joomla frontend cache clear","FORM_NOT_FOUND_CONTINUE_QA")
+
+          # Verify image and actual ARI slider order on a fresh URL.
+          public=public_get("/images/banners/"+NAME)
+          assert hashlib.sha256(public).hexdigest()==SHA
+          class Slider(HTMLParser):
+              def __init__(self):super().__init__();self.ins=False;self.depth=0;self.items=[]
+              def handle_starttag(self,t,a):
+                  d=dict(a);void=t in ("img","input","link","meta","br","hr","source","area","base","col","embed","param","track","wbr")
+                  if not self.ins and d.get("id")=="ais_130":
+                      self.ins=True;self.depth=0 if void else 1
+                  elif self.ins and not void:self.depth+=1
+                  if self.ins and t=="img" and "imageslider-item" in d.get("class","").split():
+                      pp=U.urlsplit(U.urljoin(BASE+"/",d.get("src","")))
+                      if "/images/banners/" in pp.path:self.items.append(U.unquote(pp.path.rsplit("/",1)[-1]))
+              def handle_endtag(self,t):
+                  if self.ins:
+                      self.depth-=1
+                      if self.depth<=0:self.ins=False
+          home=public_get("/?conference_banner="+uuid.uuid4().hex)
+          sp=Slider();sp.feed(home.decode("utf-8","replace"))
+          log("Homepage slides",",".join(sp.items[:8]))
+          assert sp.items,"slider #ais_130 not found"
+          assert sp.items[0]==NAME,"conference banner is not first"
+          assert len(sp.items)==len(set(sp.items)),"duplicate slides"
+          log("First homepage banner","PASS_"+NAME)
+          PY
