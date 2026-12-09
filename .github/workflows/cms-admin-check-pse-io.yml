@@ -123,6 +123,10 @@ jobs:
               ("Templates", "option=com_templates&view=styles"),
               ("Extensions", "option=com_installer&view=manage"),
               ("Global configuration", "option=com_config"),
+              ("Global configuration application", "option=com_config&view=application"),
+              ("Plugins", "option=com_plugins&view=plugins"),
+              ("Modules", "option=com_modules&view=modules"),
+              ("System information", "option=com_admin&view=sysinfo"),
           )
 
           for label, route in checks:
@@ -150,7 +154,18 @@ jobs:
                   state = "DENIED_OR_LOGIN" if denied or login_page else "PASS_COMPONENT_FORM" if route_matches and own_form else "ROUTE_REACHED_NOT_CONFIRMED" if route_matches else "REDIRECTED_NOT_CONFIRMED"
                   report("CMS " + label, state)
               except HTTPError as e:
-                  report("CMS " + label, "HTTP_" + str(e.code))
+                  try:
+                      err = e.read(500000).decode("utf-8", "replace").lower()
+                  except Exception:
+                      err = ""
+                  denied = any(x in err for x in (
+                      "you are not authorised to view",
+                      "you are not authorized to view",
+                      "you do not have permission",
+                      "không có quyền truy cập",
+                      "không được phép truy cập"
+                  ))
+                  report("CMS " + label, ("DENIED_HTTP_" if denied else "HTTP_") + str(e.code))
               except Exception as e:
                   report("CMS " + label, "FAILED_" + type(e).__name__)
 
