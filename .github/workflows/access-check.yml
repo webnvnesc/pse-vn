@@ -149,7 +149,7 @@ jobs:
                       self.current = None
           def same_origin(url):
               u = urllib.parse.urlsplit(url)
-              return u.scheme == "https" and u.hostname == "pse.vn" and u.port in (None,443) and not u.username and not u.password
+              return u.scheme == "https" and u.hostname == "pse.io.vn" and u.port in (None,443) and not u.username and not u.password
           class LocalRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   if not same_origin(newurl):
@@ -163,7 +163,7 @@ jobs:
               try:
                   opener = urllib.request.build_opener(LocalRedirect(), urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
                   opener.addheaders = [("User-Agent", "Mozilla/5.0 (compatible; PSE owner access check)")]
-                  url, html = read(opener, "https://pse.vn/administrator/")
+                  url, html = read(opener, "https://pse.io.vn/administrator/")
                   report("Administrator endpoint", "PASS")
                   parser = Forms()
                   parser.feed(html)
@@ -181,7 +181,7 @@ jobs:
                           data = {i["name"]: i.get("value") or "" for i in fields if i.get("type", "").lower() == "hidden"}
                           data[user["name"]] = os.environ["WP_ADMIN_USERNAME"]
                           data[password["name"]] = os.environ["WP_ADMIN_PASSWORD"]
-                          req = urllib.request.Request(action, urllib.parse.urlencode(data).encode(), headers={"Referer":url,"Origin":"https://pse.vn","Content-Type":"application/x-www-form-urlencoded"})
+                          req = urllib.request.Request(action, urllib.parse.urlencode(data).encode(), headers={"Referer":url,"Origin":"https://pse.io.vn","Content-Type":"application/x-www-form-urlencoded"})
                           end, body = read(opener, req)
                           p2 = Forms()
                           p2.feed(body)
@@ -200,7 +200,7 @@ jobs:
                                   ("Global configuration", "option=com_config", ("com_config","global configuration","configuration")),
                               ):
                                   try:
-                                      target = "https://pse.vn/administrator/index.php?" + route
+                                      target = "https://pse.io.vn/administrator/index.php?" + route
                                       dest, page = read(opener, target)
                                       lower_page = page.lower()
                                       p3 = Forms()
