@@ -1,0 +1,159 @@
+name: Joomla admin permission check pse.io.vn
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/cms-admin-check-pse-io.yml'
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Check Joomla login and component permissions
+        env:
+          CMS_USER: ${{ secrets.WP_ADMIN_USERNAME }}
+          CMS_PASSWORD: ${{ secrets.WP_ADMIN_PASSWORD }}
+        run: |
+          python3 - <<'PY'
+          import os, re, urllib.parse as U, urllib.request as R, http.cookiejar
+          from html.parser import HTMLParser
+          from urllib.error import HTTPError
+
+          BASE = "https://pse.io.vn"
+          results = []
+
+          def report(label, value):
+              line = f"{label}: {value}"
+              results.append(line)
+              print(line, flush=True)
+
+          def same_origin(url):
+              p = U.urlsplit(url)
+              return p.scheme == "https" and p.hostname == "pse.io.vn" and p.port in (None, 443) and not p.username and not p.password
+
+          class LocalRedirect(R.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if not same_origin(newurl):
+                      raise ValueError("Cross-origin redirect")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          class Forms(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.forms = []
+                  self.current = None
+              def handle_starttag(self, tag, attrs):
+                  a = dict(attrs)
+                  if tag == "form":
+                      self.current = {"action": a.get("action") or "", "method": a.get("method") or "get", "fields": []}
+                      self.forms.append(self.current)
+                  elif tag == "input" and self.current is not None and a.get("name"):
+                      self.current["fields"].append(a)
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self.current = None
+
+          def read(opener, req):
+              with opener.open(req, timeout=12) as r:
+                  return r.geturl(), r.read(2_000_000).decode("utf-8", "replace")
+
+          if not os.getenv("CMS_USER") or not os.getenv("CMS_PASSWORD"):
+              report("CMS secrets", "MISSING")
+              raise SystemExit(0)
+
+          report("CMS secrets", "PRESENT")
+          opener = R.build_opener(LocalRedirect(), R.HTTPCookieProcessor(http.cookiejar.CookieJar()))
+          opener.addheaders = [("User-Agent", "Mozilla/5.0 (compatible; PSE owner permission check)")]
+
+          try:
+              url, html = read(opener, BASE + "/administrator/")
+              report("Administrator endpoint", "PASS")
+          except Exception as e:
+              report("Administrator endpoint", "FAILED_" + type(e).__name__)
+              raise SystemExit(0)
+
+          p = Forms(); p.feed(html)
+          form = next((f for f in p.forms if any(i.get("type","").lower() == "password" for i in f["fields"])), None)
+          if not form or form["method"].lower() != "post":
+              report("CMS login", "LOGIN_FORM_NOT_CONFIRMED")
+              raise SystemExit(0)
+
+          user = next((i for i in form["fields"] if i["name"].lower() in ("username","user","log","email")), None)
+          password = next((i for i in form["fields"] if i.get("type","").lower() == "password"), None)
+          action = U.urljoin(url, form["action"])
+          if not user or not password or not same_origin(action):
+              report("CMS login", "SAFE_FORM_VALIDATION_FAILED")
+              raise SystemExit(0)
+
+          data = {i["name"]: i.get("value") or "" for i in form["fields"] if i.get("type","").lower() == "hidden"}
+          data[user["name"]] = os.environ["CMS_USER"]
+          data[password["name"]] = os.environ["CMS_PASSWORD"]
+
+          try:
+              req = R.Request(action, U.urlencode(data).encode(), headers={
+                  "Referer": url,
+                  "Origin": BASE,
+                  "Content-Type": "application/x-www-form-urlencoded"
+              })
+              end, body = read(opener, req)
+          except HTTPError as e:
+              report("CMS login", "HTTP_" + str(e.code))
+              raise SystemExit(0)
+          except Exception as e:
+              report("CMS login", "FAILED_" + type(e).__name__)
+              raise SystemExit(0)
+
+          p2 = Forms(); p2.feed(body)
+          still_login = any(i.get("type","").lower() == "password" for f in p2.forms for i in f["fields"])
+          lower = body.lower()
+          logout = bool(re.search(r"task(?:=|%3d)(?:user\.)?logout|com_login[^\s\"'<>]{0,100}logout", lower))
+          dashboard = ("option=com_cpanel" in lower or "option=com_content" in lower or "option=com_users" in lower)
+
+          if not (logout and dashboard and not still_login):
+              report("CMS login", "NOT_CONFIRMED_LOGIN_OR_MFA")
+              raise SystemExit(0)
+
+          report("CMS login", "PASS_DASHBOARD")
+
+          checks = (
+              ("Articles", "option=com_content&view=articles"),
+              ("Menus", "option=com_menus&view=menus"),
+              ("Users", "option=com_users&view=users"),
+              ("Templates", "option=com_templates&view=styles"),
+              ("Extensions", "option=com_installer&view=manage"),
+              ("Global configuration", "option=com_config"),
+          )
+
+          for label, route in checks:
+              target = BASE + "/administrator/index.php?" + route
+              try:
+                  dest, page = read(opener, target)
+                  low = page.lower()
+                  pf = Forms(); pf.feed(page)
+                  login_page = any(i.get("type","").lower() == "password" for f in pf.forms for i in f["fields"])
+                  denied = any(x in low for x in (
+                      "you are not authorised to view",
+                      "you are not authorized to view",
+                      "you do not have permission",
+                      "không có quyền truy cập",
+                      "không được phép truy cập"
+                  ))
+                  expected = U.parse_qs(U.urlsplit(target).query)
+                  actual = U.parse_qs(U.urlsplit(dest).query)
+                  route_matches = all(actual.get(k) == v for k, v in expected.items())
+                  own_form = any(
+                      (U.parse_qs(U.urlsplit(U.urljoin(dest, f["action"])).query).get("option") == expected.get("option"))
+                      or any(i.get("name") == "option" and i.get("value") == expected["option"][0] for i in f["fields"])
+                      for f in pf.forms
+                  )
+                  state = "DENIED_OR_LOGIN" if denied or login_page else "PASS_COMPONENT_FORM" if route_matches and own_form else "ROUTE_REACHED_NOT_CONFIRMED" if route_matches else "REDIRECTED_NOT_CONFIRMED"
+                  report("CMS " + label, state)
+              except HTTPError as e:
+                  report("CMS " + label, "HTTP_" + str(e.code))
+              except Exception as e:
+                  report("CMS " + label, "FAILED_" + type(e).__name__)
+
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+              f.write("## Joomla admin permission check — pse.io.vn\n\n" + "\n".join("- " + x for x in results) + "\n")
+          PY
